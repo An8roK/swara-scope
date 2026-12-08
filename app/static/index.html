@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.3.1</span>
+          <span class="brand-badge">v0.4.0</span>
         </div>
       </div>
 
@@ -114,12 +114,27 @@
       </div>
 
       <div class="control-group right-aligned">
+        <div class="motif-toolbar" aria-label="Motif finder controls">
+          <button id="findSimilarBtn" class="motif-search-btn" type="button" disabled title="Find recurring motifs / sangatis matching the active selection">
+            Find Similar
+          </button>
+          <select id="motifTargetSelect" class="studio-select motif-target-select" aria-label="Motif search target voices" title="Target voices for motif search">
+            <option value="both" selected>Target: Both</option>
+            <option value="vocal">Target: Vocal</option>
+            <option value="violin">Target: Violin</option>
+          </select>
+          <button id="motifOctInvBtn" class="mini-toggle-btn active" type="button" aria-pressed="true" title="Octave-invariant motif matching (-1, 0, +1 oct)">Oct-Inv</button>
+          <button id="sangatiDrawerToggleBtn" class="sangati-drawer-btn" type="button" aria-expanded="false" aria-controls="sangatiStackDrawer" title="Toggle Sangati Stack drawer">
+            <span>Sangati Stack</span>
+            <span id="sangatiCountBadge" class="drawer-count hidden">0</span>
+            <span id="sangatiDrawerChevron" class="drawer-chevron">▴</span>
+          </button>
+        </div>
         <button id="ragaDrawerToggleBtn" class="raga-drawer-btn" type="button" aria-expanded="false" aria-controls="ragaIntelDrawer" title="Toggle Raga Intelligence analytics drawer">
           <span>Raga Intelligence</span>
           <span id="ragaDrawerChevron" class="drawer-chevron">▴</span>
         </button>
         <button id="resetZoomBtn" class="ghost-btn" type="button" title="Reset horizontal & vertical zoom">Reset View</button>
-        <span class="hint-text">Click: Seek · Drag: Loop · Wheel: Zoom</span>
       </div>
     </section>
 
@@ -248,6 +263,8 @@
             <span id="phraseWindowLabel" class="panel-subtitle">Phrase: --</span>
           </div>
           <div class="phase-controls">
+            <button id="pinGhostBtn" class="ghost-pin-btn" type="button" title="Pin current Phase Portrait as translucent comparison ghost">Pin Ghost</button>
+            <button id="clearGhostBtn" class="ghost-clear-btn hidden" type="button" title="Clear pinned Phase Portrait ghost">Clear Ghost</button>
             <div class="mini-segmented" role="group" aria-label="Phase portrait voice filter">
               <button class="mini-seg-btn active" type="button" data-phase-voice="both">Both</button>
               <button class="mini-seg-btn" type="button" data-phase-voice="vocal">Vocal</button>
@@ -258,6 +275,13 @@
               <button class="mini-seg-btn" type="button" data-phase-register="fold">Fold Oct</button>
             </div>
           </div>
+        </div>
+        <div id="phaseGhostBar" class="phase-ghost-bar hidden" aria-label="Phase portrait ghost comparison">
+          <div class="ghost-legend">
+            <span class="gl-ghost"><i class="ghost-dash"></i><span id="ghostLegendLabel">Ghost</span></span>
+            <span class="gl-active"><i class="active-solid"></i>Active</span>
+          </div>
+          <div id="ghostDeltaReadout" class="ghost-deltas">Span Δ -- · Peak Vel Δ -- · Dur Δ --</div>
         </div>
         <div class="phase-canvas-wrap">
           <canvas id="phaseCanvas"></canvas>
@@ -476,6 +500,38 @@
             </div>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Sangati Evolution Stack Drawer (SwaraScope v0.4.0) -->
+    <section id="sangatiStackDrawer" class="raga-intel-drawer sangati-drawer collapsed" aria-label="Sangati Evolution Stack Drawer">
+      <div class="raga-drawer-header">
+        <div class="raga-drawer-title-group">
+          <span class="panel-title">Sangati Stack</span>
+          <span id="sangatiQueryBadge" class="sangati-query-badge">No query yet</span>
+          <div class="mini-segmented" role="group" aria-label="Sangati sort order">
+            <button class="mini-seg-btn active" type="button" data-sangati-sort="similarity">By Similarity</button>
+            <button class="mini-seg-btn" type="button" data-sangati-sort="chronological">Chronological</button>
+          </div>
+          <div class="mini-segmented" role="group" aria-label="Sangati view mode">
+            <button class="mini-seg-btn active" type="button" data-sangati-view="cards">Stacked Cards</button>
+            <button class="mini-seg-btn" type="button" data-sangati-view="overlay">Aligned Overlay</button>
+          </div>
+          <span id="sangatiStatusText" class="panel-subtitle">Drag a phrase on the Swara-Canvas and click Find Similar</span>
+        </div>
+        <div class="sangati-header-actions">
+          <button id="clearMotifMatchesBtn" class="ghost-btn raga-close-btn" type="button" title="Clear motif match brackets">Clear</button>
+          <button id="sangatiDrawerCloseBtn" class="ghost-btn raga-close-btn" type="button" title="Collapse Sangati Stack drawer">▾ Collapse</button>
+        </div>
+      </div>
+
+      <div id="sangatiBodyCards" class="sangati-cards-wrap">
+        <div class="sangati-empty-state">Select or drag a voiced phrase (≥ 0.35 s) and click <strong>Find Similar</strong> to discover recurring motifs and sangati variations.</div>
+      </div>
+
+      <div id="sangatiBodyOverlay" class="sangati-overlay-wrap hidden">
+        <div id="sangatiOverlayChips" class="sangati-overlay-chips"></div>
+        <div id="sangatiOverlaySvgWrap" class="sangati-overlay-svg-wrap"></div>
       </div>
     </section>
   </div>

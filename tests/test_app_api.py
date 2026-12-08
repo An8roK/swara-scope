@@ -105,11 +105,14 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.3.1" in res.text
+    assert "v0.4.0" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
     assert "interplayCanvas" in res.text
     assert "interplayStrip" in res.text
+    assert "findSimilarBtn" in res.text
+    assert "sangatiStackDrawer" in res.text
+    assert "pinGhostBtn" in res.text
     assert "phaseCanvas" in res.text
     assert "Folded 1-Oct" in res.text
     assert "Ascent vs. Descent" in res.text
@@ -471,6 +474,65 @@ def test_interplay_endpoint(fixture_cache_and_client: tuple[Path, str, TestClien
 
     # Unknown clip -> 404
     missing = client.get("/api/clips/unknown_clip_9999/interplay")
+    assert missing.status_code == 404
+
+
+def test_motif_search_endpoint(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
+    _, clip_id, client = fixture_cache_and_client
+
+    res = client.post(
+        f"/api/clips/{clip_id}/motif_search",
+        json={
+            "voice": "vocal",
+            "target_voices": ["vocal", "violin"],
+            "t_start": 0.4,
+            "t_end": 1.6,
+            "top_k": 5,
+            "max_mae_cents": 160.0,
+            "octave_invariant": True,
+        },
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    json.dumps(payload, allow_nan=False)
+
+    assert payload["clip_id"] == clip_id
+    assert {"query", "matches"}.issubset(payload.keys())
+    assert len(payload["query"]["aligned_contour_cents"]) == 100
+    assert isinstance(payload["matches"], list)
+    assert len(payload["matches"]) >= 1
+    top = payload["matches"][0]
+    assert {"rank", "voice", "t_start", "t_end", "duration_ratio", "octave_offset", "dtw_mae_cents", "aligned_contour_cents"}.issubset(
+        top.keys()
+    )
+    assert len(top["aligned_contour_cents"]) == 100
+
+    # Invalid duration (too short < 0.35s) -> 400
+    short_req = client.post(
+        f"/api/clips/{clip_id}/motif_search",
+        json={"voice": "vocal", "t_start": 0.5, "t_end": 0.7},
+    )
+    assert short_req.status_code == 400
+
+    # Invalid voice -> 400
+    bad_voice = client.post(
+        f"/api/clips/{clip_id}/motif_search",
+        json={"voice": "flute", "t_start": 0.5, "t_end": 1.5},
+    )
+    assert bad_voice.status_code == 400
+
+    # Empty target_voices -> 400
+    empty_targets = client.post(
+        f"/api/clips/{clip_id}/motif_search",
+        json={"voice": "vocal", "target_voices": [], "t_start": 0.5, "t_end": 1.5},
+    )
+    assert empty_targets.status_code == 400
+
+    # Unknown clip -> 404
+    missing = client.post(
+        "/api/clips/unknown_clip_9999/motif_search",
+        json={"voice": "vocal", "t_start": 0.5, "t_end": 1.5},
+    )
     assert missing.status_code == 404
 
 

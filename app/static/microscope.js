@@ -29,6 +29,9 @@ class PhasePortraitView {
     this.playheadS = null;
     this._cursorWasActive = false;
 
+    // Pinned comparison ghost trace (v0.4.0)
+    this.ghost = null;
+
     this.resize();
   }
 
@@ -45,6 +48,16 @@ class PhasePortraitView {
 
   setMetrics(phraseMetrics) {
     this.metrics = phraseMetrics;
+    this.render();
+  }
+
+  setGhost(ghostObj) {
+    this.ghost = ghostObj || null;
+    this.render();
+  }
+
+  clearGhost() {
+    this.ghost = null;
     this.render();
   }
 
@@ -117,7 +130,8 @@ class PhasePortraitView {
     const aPts = this._isViolinVisible()
       ? this._transformPoints(this.metrics?.violin?.phase_portrait)
       : [];
-    const allPts = [...vPts, ...aPts];
+    const gPts = this.ghost ? this._transformPoints(this.ghost.pts) : [];
+    const allPts = [...vPts, ...aPts, ...gPts];
 
     if (allPts.length < 2) {
       ctx.fillStyle = "#64748B";
@@ -217,6 +231,9 @@ class PhasePortraitView {
       this.playheadS <= this.metrics.end_s;
     const baseOpacityScale = liveActive ? 0.52 : 1.0;
 
+    if (gPts.length >= 2) {
+      this._drawGhostOrbit(ctx, gPts, toX, toY);
+    }
     if (aPts.length >= 2) {
       this._drawOrbit(ctx, aPts, toX, toY, "56, 189, 248", baseOpacityScale);
     }
@@ -233,6 +250,37 @@ class PhasePortraitView {
       }
     }
 
+    ctx.restore();
+  }
+
+  _drawGhostOrbit(ctx, pts, toX, toY) {
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.44)";
+    ctx.lineWidth = 1.5;
+    const n = pts.length;
+    ctx.beginPath();
+    let penDown = false;
+    for (let i = 0; i < n; i++) {
+      const p = pts[i];
+      if (i > 0) {
+        const prev = pts[i - 1];
+        if ((p.t - prev.t) > 0.025 || Math.abs(p.c - prev.c) > 220) {
+          penDown = false;
+        }
+      }
+      const x = toX(p.c);
+      const y = toY(p.dc_dt);
+      if (!penDown) {
+        ctx.moveTo(x, y);
+        penDown = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -379,6 +427,15 @@ class SwaraScopeWorkbench {
     this._ragaFetchSeq = 0;
     this._interplayFetchSeq = 0;
     this.interplayData = null;
+    this.motifResult = null;
+    this.motifOctaveInvariant = true;
+    this.sangatiDrawerOpen = false;
+    this.sangatiSortMode = "similarity"; // "similarity" | "chronological"
+    this.sangatiViewMode = "cards"; // "cards" | "overlay"
+    this.selectedMotifRank = null;
+    this.overlayVisibleRanks = new Set();
+    this.currentPhraseMetrics = null;
+    this.pinnedGhost = null;
     this._phraseFetchTimer = null;
     this._jobPollTimer = null;
 
@@ -477,6 +534,26 @@ class SwaraScopeWorkbench {
       ipRoleShares: document.getElementById("ipRoleShares"),
       ipSparkRange: document.getElementById("ipSparkRange"),
       interplayLagSparkWrap: document.getElementById("interplayLagSparkWrap"),
+      findSimilarBtn: document.getElementById("findSimilarBtn"),
+      motifTargetSelect: document.getElementById("motifTargetSelect"),
+      motifOctInvBtn: document.getElementById("motifOctInvBtn"),
+      sangatiDrawerToggleBtn: document.getElementById("sangatiDrawerToggleBtn"),
+      sangatiCountBadge: document.getElementById("sangatiCountBadge"),
+      sangatiDrawerChevron: document.getElementById("sangatiDrawerChevron"),
+      sangatiDrawerCloseBtn: document.getElementById("sangatiDrawerCloseBtn"),
+      clearMotifMatchesBtn: document.getElementById("clearMotifMatchesBtn"),
+      sangatiStackDrawer: document.getElementById("sangatiStackDrawer"),
+      sangatiQueryBadge: document.getElementById("sangatiQueryBadge"),
+      sangatiStatusText: document.getElementById("sangatiStatusText"),
+      sangatiBodyCards: document.getElementById("sangatiBodyCards"),
+      sangatiBodyOverlay: document.getElementById("sangatiBodyOverlay"),
+      sangatiOverlayChips: document.getElementById("sangatiOverlayChips"),
+      sangatiOverlaySvgWrap: document.getElementById("sangatiOverlaySvgWrap"),
+      pinGhostBtn: document.getElementById("pinGhostBtn"),
+      clearGhostBtn: document.getElementById("clearGhostBtn"),
+      phaseGhostBar: document.getElementById("phaseGhostBar"),
+      ghostLegendLabel: document.getElementById("ghostLegendLabel"),
+      ghostDeltaReadout: document.getElementById("ghostDeltaReadout"),
       analyzeModal: document.getElementById("analyzeModal"),
       ytUrlInput: document.getElementById("ytUrlInput"),
       ytPreviewFrame: document.getElementById("ytPreviewFrame"),
@@ -583,9 +660,12 @@ class SwaraScopeWorkbench {
       });
     });
 
-    // Collapsible Raga Intelligence Drawer toggle & Voice pill
+    // Collapsible Raga Intelligence Drawer & Sangati Stack Drawer toggles (mutually exclusive)
     const setDrawerOpen = (open) => {
       this.ragaDrawerOpen = Boolean(open);
+      if (this.ragaDrawerOpen && this.sangatiDrawerOpen) {
+        setSangatiDrawerOpen(false);
+      }
       if (this.el.ragaIntelDrawer) {
         this.el.ragaIntelDrawer.classList.toggle("collapsed", !this.ragaDrawerOpen);
       }
@@ -597,11 +677,72 @@ class SwaraScopeWorkbench {
         this.el.ragaDrawerChevron.textContent = this.ragaDrawerOpen ? "▾" : "▴";
       }
     };
+    const setSangatiDrawerOpen = (open) => {
+      this.sangatiDrawerOpen = Boolean(open);
+      if (this.sangatiDrawerOpen && this.ragaDrawerOpen) {
+        setDrawerOpen(false);
+      }
+      if (this.el.sangatiStackDrawer) {
+        this.el.sangatiStackDrawer.classList.toggle("collapsed", !this.sangatiDrawerOpen);
+      }
+      if (this.el.sangatiDrawerToggleBtn) {
+        this.el.sangatiDrawerToggleBtn.classList.toggle("active", this.sangatiDrawerOpen);
+        this.el.sangatiDrawerToggleBtn.setAttribute("aria-expanded", String(this.sangatiDrawerOpen));
+      }
+      if (this.el.sangatiDrawerChevron) {
+        this.el.sangatiDrawerChevron.textContent = this.sangatiDrawerOpen ? "▾" : "▴";
+      }
+    };
+    this._setSangatiDrawerOpen = setSangatiDrawerOpen;
+
     if (this.el.ragaDrawerToggleBtn) {
       this.el.ragaDrawerToggleBtn.addEventListener("click", () => setDrawerOpen(!this.ragaDrawerOpen));
     }
     if (this.el.ragaDrawerCloseBtn) {
       this.el.ragaDrawerCloseBtn.addEventListener("click", () => setDrawerOpen(false));
+    }
+    if (this.el.sangatiDrawerToggleBtn) {
+      this.el.sangatiDrawerToggleBtn.addEventListener("click", () => setSangatiDrawerOpen(!this.sangatiDrawerOpen));
+    }
+    if (this.el.sangatiDrawerCloseBtn) {
+      this.el.sangatiDrawerCloseBtn.addEventListener("click", () => setSangatiDrawerOpen(false));
+    }
+    if (this.el.clearMotifMatchesBtn) {
+      this.el.clearMotifMatchesBtn.addEventListener("click", () => this._clearMotifMatches());
+    }
+    if (this.el.findSimilarBtn) {
+      this.el.findSimilarBtn.addEventListener("click", () => this.runMotifSearch());
+    }
+    if (this.el.motifOctInvBtn) {
+      this.el.motifOctInvBtn.addEventListener("click", () => {
+        this.motifOctaveInvariant = !this.motifOctaveInvariant;
+        this.el.motifOctInvBtn.classList.toggle("active", this.motifOctaveInvariant);
+        this.el.motifOctInvBtn.setAttribute("aria-pressed", String(this.motifOctaveInvariant));
+      });
+    }
+    document.querySelectorAll("[data-sangati-sort]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-sangati-sort]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.sangatiSortMode = btn.dataset.sangatiSort;
+        this._renderSangatiStack();
+      });
+    });
+    document.querySelectorAll("[data-sangati-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-sangati-view]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.sangatiViewMode = btn.dataset.sangatiView;
+        this._renderSangatiStack();
+      });
+    });
+
+    // Phase-Portrait Ghosting buttons
+    if (this.el.pinGhostBtn) {
+      this.el.pinGhostBtn.addEventListener("click", () => this._pinCurrentPhaseGhost());
+    }
+    if (this.el.clearGhostBtn) {
+      this.el.clearGhostBtn.addEventListener("click", () => this._clearPhaseGhost());
     }
     document.querySelectorAll("[data-raga-voice]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1047,6 +1188,8 @@ class SwaraScopeWorkbench {
         this.activeLoop = null;
         this.audio.clearLoop();
         this.swaraView.setLoop(null, null);
+        this._clearMotifMatches();
+        this._clearPhaseGhost();
         this.el.loopRangeBadge.classList.add("hidden");
         this._setKdeMode(false, analysis.kde, analysis.folded_kde);
 
@@ -1149,8 +1292,11 @@ class SwaraScopeWorkbench {
         this._setKdeMode(true, m.kde, m.folded_kde);
       }
 
+      this.currentPhraseMetrics = m;
       this.phaseView.setMetrics(m);
       this._renderMetricCards(m);
+      this._updateFindSimilarAvailability();
+      this._updateGhostDeltaReadout();
 
       const mixSummary = useLoopKde ? m.phrase_gamaka_summary : (this.analysisData?.gamaka_summary || m.phrase_gamaka_summary);
       if (mixSummary) {
@@ -1865,6 +2011,452 @@ class SwaraScopeWorkbench {
 
     wrap.innerHTML = "";
     wrap.appendChild(svg);
+  }
+
+  _getActiveSearchWindow() {
+    if (this.activeLoop && this.activeLoop.end > this.activeLoop.start) {
+      return { start: this.activeLoop.start, end: this.activeLoop.end };
+    }
+    if (this.currentPhraseMetrics && this.currentPhraseMetrics.end_s > this.currentPhraseMetrics.start_s) {
+      return { start: this.currentPhraseMetrics.start_s, end: this.currentPhraseMetrics.end_s };
+    }
+    return null;
+  }
+
+  _updateFindSimilarAvailability() {
+    if (!this.el.findSimilarBtn) return;
+    const win = this._getActiveSearchWindow();
+    const ok = Boolean(this.activeClipId && win && (win.end - win.start) >= 0.35);
+    this.el.findSimilarBtn.disabled = !ok;
+  }
+
+  _clearMotifMatches() {
+    this.motifResult = null;
+    this.selectedMotifRank = null;
+    this.overlayVisibleRanks.clear();
+    this.swaraView.setMotifMatches([], null);
+    if (this.el.sangatiCountBadge) {
+      this.el.sangatiCountBadge.textContent = "0";
+      this.el.sangatiCountBadge.classList.add("hidden");
+    }
+    if (this.el.sangatiQueryBadge) {
+      this.el.sangatiQueryBadge.textContent = "No query yet";
+    }
+    if (this.el.sangatiStatusText) {
+      this.el.sangatiStatusText.textContent = "Drag a phrase on the Swara-Canvas and click Find Similar";
+    }
+    this._renderSangatiStack();
+  }
+
+  async runMotifSearch() {
+    if (!this.activeClipId) return;
+    const win = this._getActiveSearchWindow();
+    if (!win || (win.end - win.start) < 0.35) return;
+
+    const targetMode = this.el.motifTargetSelect ? this.el.motifTargetSelect.value : "both";
+    const targetVoices =
+      targetMode === "vocal" ? ["vocal"] : targetMode === "violin" ? ["violin"] : ["vocal", "violin"];
+
+    if (this.el.findSimilarBtn) {
+      this.el.findSimilarBtn.disabled = true;
+      this.el.findSimilarBtn.textContent = "Searching…";
+    }
+    if (this.el.sangatiStatusText) {
+      this.el.sangatiStatusText.textContent = "Running Subsequence DTW across clip…";
+    }
+
+    try {
+      const payload = {
+        voice: this.ragaVoice || "vocal",
+        target_voices: targetVoices,
+        t_start: win.start,
+        t_end: win.end,
+        top_k: 8,
+        max_mae_cents: 160.0,
+        octave_invariant: this.motifOctaveInvariant,
+        tonic_hz: this.effectiveTonicHz,
+      };
+      const res = await fetch(`/api/clips/${encodeURIComponent(this.activeClipId)}/motif_search`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`);
+      }
+
+      this.motifResult = data;
+      this.selectedMotifRank = data.matches && data.matches.length > 0 ? data.matches[0].rank : null;
+      this.overlayVisibleRanks = new Set((data.matches || []).slice(0, 4).map((m) => m.rank));
+      this.swaraView.setMotifMatches(data.matches || [], this.selectedMotifRank);
+
+      const nMatches = (data.matches || []).length;
+      if (this.el.sangatiCountBadge) {
+        this.el.sangatiCountBadge.textContent = String(nMatches);
+        this.el.sangatiCountBadge.classList.toggle("hidden", nMatches === 0);
+      }
+      if (this.el.sangatiQueryBadge && data.query) {
+        const q = data.query;
+        const spanTxt = q.pitch_span_cents !== null ? ` · Span ${Math.round(q.pitch_span_cents)}¢` : "";
+        this.el.sangatiQueryBadge.textContent =
+          `Query (${q.voice}): ${q.t_start.toFixed(2)}s–${q.t_end.toFixed(2)}s${spanTxt}`;
+      }
+      if (this.el.sangatiStatusText) {
+        this.el.sangatiStatusText.textContent =
+          nMatches > 0
+            ? `${nMatches} match${nMatches === 1 ? "" : "es"} found · click a row to jump & compare`
+            : "No recurring matches below 160¢ DTW MAE";
+      }
+
+      this._renderSangatiStack();
+      if (this._setSangatiDrawerOpen) {
+        this._setSangatiDrawerOpen(true);
+      }
+    } catch (err) {
+      if (this.el.sangatiStatusText) {
+        this.el.sangatiStatusText.textContent = `Motif search error: ${err.message || err}`;
+      }
+      if (this._setSangatiDrawerOpen) {
+        this._setSangatiDrawerOpen(true);
+      }
+    } finally {
+      if (this.el.findSimilarBtn) {
+        this.el.findSimilarBtn.textContent = "Find Similar";
+        this._updateFindSimilarAvailability();
+      }
+    }
+  }
+
+  _sortedMotifMatches() {
+    const matches = (this.motifResult && this.motifResult.matches) ? [...this.motifResult.matches] : [];
+    if (this.sangatiSortMode === "chronological") {
+      matches.sort((a, b) => a.t_start - b.t_start);
+    } else {
+      matches.sort((a, b) => a.dtw_mae_cents - b.dtw_mae_cents);
+    }
+    return matches;
+  }
+
+  _buildContourPath(contour, w, h, padX, padY, yMin, yMax) {
+    const plotW = Math.max(1, w - 2 * padX);
+    const plotH = Math.max(1, h - 2 * padY);
+    const n = contour.length;
+    const parts = [];
+    let penDown = false;
+    for (let i = 0; i < n; i++) {
+      const val = contour[i];
+      if (val === null || val === undefined || !Number.isFinite(val)) {
+        penDown = false;
+        continue;
+      }
+      const x = padX + (i / Math.max(1, n - 1)) * plotW;
+      const y = padY + (1 - (val - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+      parts.push(`${penDown ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`);
+      penDown = true;
+    }
+    return parts.join(" ");
+  }
+
+  _renderSangatiStack() {
+    const cardsWrap = this.el.sangatiBodyCards;
+    const overlayWrap = this.el.sangatiBodyOverlay;
+    if (!cardsWrap || !overlayWrap) return;
+
+    const showOverlay = this.sangatiViewMode === "overlay";
+    cardsWrap.classList.toggle("hidden", showOverlay);
+    overlayWrap.classList.toggle("hidden", !showOverlay);
+
+    if (!this.motifResult || !this.motifResult.matches || this.motifResult.matches.length === 0) {
+      cardsWrap.innerHTML =
+        `<div class="sangati-empty-state">Select or drag a voiced phrase (≥ 0.35 s) and click <strong>Find Similar</strong> to discover recurring motifs and sangati variations.</div>`;
+      if (this.el.sangatiOverlayChips) this.el.sangatiOverlayChips.innerHTML = "";
+      if (this.el.sangatiOverlaySvgWrap) {
+        this.el.sangatiOverlaySvgWrap.innerHTML = `<div class="sangati-empty-state">No motif matches to overlay</div>`;
+      }
+      return;
+    }
+
+    const matches = this._sortedMotifMatches();
+    if (showOverlay) {
+      this._renderSangatiOverlay(this.motifResult.query, matches);
+    } else {
+      this._renderSangatiCards(this.motifResult.query, matches);
+    }
+  }
+
+  _renderSangatiCards(query, matches) {
+    const wrap = this.el.sangatiBodyCards;
+    wrap.innerHTML = "";
+
+    const qContour = (query && query.aligned_contour_cents) || [];
+
+    for (const m of matches) {
+      const row = document.createElement("div");
+      row.className = "sangati-card-row" + (this.selectedMotifRank === m.rank ? " active" : "");
+
+      const octTxt = m.octave_offset === 0 ? "0 oct" : `${m.octave_offset > 0 ? "+" : ""}${m.octave_offset} oct`;
+      const spanDelta = m.delta_span_cents;
+      const spanTxt = spanDelta === null || spanDelta === undefined ? "—" : `${spanDelta >= 0 ? "+" : ""}${Math.round(spanDelta)}¢`;
+      const spanCls = spanDelta === null || spanDelta === undefined ? "" : spanDelta > 15 ? " pos" : spanDelta < -15 ? " neg" : "";
+
+      // Compute shared Y bounds for mini SVG (query + match)
+      const finiteVals = [...qContour, ...(m.aligned_contour_cents || [])].filter(
+        (v) => v !== null && v !== undefined && Number.isFinite(v)
+      );
+      let yMin = finiteVals.length ? Math.min(...finiteVals) - 25 : 0;
+      let yMax = finiteVals.length ? Math.max(...finiteVals) + 25 : 1200;
+      if (yMax - yMin < 80) {
+        const mid = 0.5 * (yMin + yMax);
+        yMin = mid - 40;
+        yMax = mid + 40;
+      }
+
+      const qPath = this._buildContourPath(qContour, 180, 28, 4, 3, yMin, yMax);
+      const mPath = this._buildContourPath(m.aligned_contour_cents || [], 180, 28, 4, 3, yMin, yMax);
+      const mStroke = m.voice === "violin" ? "#2DD4BF" : "#F5B041";
+
+      row.innerHTML =
+        `<span class="sg-rank">#${m.rank}</span>` +
+        `<span class="sg-time">${m.t_start.toFixed(2)}s–${m.t_end.toFixed(2)}s</span>` +
+        `<span class="sg-voice ${m.voice}">${m.voice === "violin" ? "VLN" : "VCL"}</span>` +
+        `<div class="sg-stat"><span class="sg-stat-k">DTW MAE</span><span class="sg-stat-v">${m.dtw_mae_cents.toFixed(1)}¢</span></div>` +
+        `<div class="sg-stat"><span class="sg-stat-k">Dur Ratio</span><span class="sg-stat-v">${m.duration_ratio.toFixed(2)}×</span></div>` +
+        `<div class="sg-stat"><span class="sg-stat-k">Octave</span><span class="sg-stat-v">${octTxt}</span></div>` +
+        `<div class="sg-stat"><span class="sg-stat-k">Span Δ</span><span class="sg-stat-v${spanCls}">${spanTxt}</span></div>` +
+        `<div class="sg-mini-svg"><svg viewBox="0 0 180 28" preserveAspectRatio="none">` +
+          `<path d="${qPath}" fill="none" stroke="rgba(226,232,240,0.38)" stroke-width="1.2" stroke-dasharray="3 2"/>` +
+          `<path d="${mPath}" fill="none" stroke="${mStroke}" stroke-width="1.6"/>` +
+        `</svg></div>` +
+        `<button class="sg-pin-btn" type="button" title="Pin #${m.rank} to Phase Portrait Ghost">📌 Ghost</button>`;
+
+      row.addEventListener("click", (e) => {
+        if (e.target && e.target.closest(".sg-pin-btn")) return;
+        this.selectedMotifRank = m.rank;
+        this.swaraView.setMotifMatches(this.motifResult.matches, m.rank);
+        this.swaraView.focusTimeWindow(m.t_start, m.t_end);
+        this.setActiveLoop(m.t_start, m.t_end, true);
+        this._renderSangatiStack();
+      });
+
+      const pinBtn = row.querySelector(".sg-pin-btn");
+      if (pinBtn) {
+        pinBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this._pinMotifMatchGhost(m);
+        });
+      }
+
+      wrap.appendChild(row);
+    }
+  }
+
+  _renderSangatiOverlay(query, matches) {
+    const chipsWrap = this.el.sangatiOverlayChips;
+    const svgWrap = this.el.sangatiOverlaySvgWrap;
+    if (!chipsWrap || !svgWrap) return;
+
+    const palette = ["#2DD4BF", "#F5B041", "#38BDF8", "#A78BFA", "#F472B6", "#34D399", "#FB923C", "#60A5FA"];
+
+    chipsWrap.innerHTML = "";
+    const qChip = document.createElement("span");
+    qChip.className = "sg-ov-chip active";
+    qChip.innerHTML = `<i class="sg-ov-swatch" style="background:#F8FAFC"></i>Query (${query.t_start.toFixed(1)}s)`;
+    chipsWrap.appendChild(qChip);
+
+    matches.forEach((m, idx) => {
+      const color = palette[idx % palette.length];
+      const active = this.overlayVisibleRanks.has(m.rank);
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "sg-ov-chip" + (active ? " active" : "");
+      chip.style.borderColor = active ? color : "";
+      chip.innerHTML = `<i class="sg-ov-swatch" style="background:${color}"></i>#${m.rank} (${m.t_start.toFixed(1)}s · ${m.dtw_mae_cents.toFixed(0)}¢)`;
+      chip.addEventListener("click", () => {
+        if (this.overlayVisibleRanks.has(m.rank)) {
+          this.overlayVisibleRanks.delete(m.rank);
+        } else {
+          this.overlayVisibleRanks.add(m.rank);
+        }
+        this._renderSangatiOverlay(query, matches);
+      });
+      chipsWrap.appendChild(chip);
+    });
+
+    const visibleMatches = matches.filter((m) => this.overlayVisibleRanks.has(m.rank));
+    const allVals = [
+      ...(query.aligned_contour_cents || []),
+      ...visibleMatches.flatMap((m) => m.aligned_contour_cents || []),
+    ].filter((v) => v !== null && v !== undefined && Number.isFinite(v));
+
+    if (allVals.length < 2) {
+      svgWrap.innerHTML = `<div class="sangati-empty-state">Select at least one contour to display</div>`;
+      return;
+    }
+
+    let yMin = Math.min(...allVals) - 40;
+    let yMax = Math.max(...allVals) + 40;
+    if (yMax - yMin < 140) {
+      const mid = 0.5 * (yMin + yMax);
+      yMin = mid - 70;
+      yMax = mid + 70;
+    }
+
+    const w = 780;
+    const h = 180;
+    const padX = 44;
+    const padY = 16;
+
+    // 100c swara horizontal guide lines
+    const firstSemi = Math.ceil(yMin / 100) * 100;
+    const guides = [];
+    for (let sc = firstSemi; sc <= yMax; sc += 100) {
+      const y = padY + (1 - (sc - yMin) / (yMax - yMin)) * (h - 2 * padY);
+      const isSa = ((sc % 1200) + 1200) % 1200 === 0;
+      guides.push(
+        `<line x1="${padX}" x2="${w - padX}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${isSa ? "rgba(245,176,65,0.38)" : "rgba(30,41,59,0.6)"}" stroke-width="${isSa ? 1.2 : 0.8}"/>` +
+        `<text x="${padX - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="${isSa ? "#F5B041" : "#64748B"}" font-size="9" font-family="JetBrains Mono, Consolas, monospace">${Math.round(sc)}¢</text>`
+      );
+    }
+
+    const matchPaths = matches
+      .map((m, idx) => {
+        if (!this.overlayVisibleRanks.has(m.rank)) return "";
+        const color = palette[idx % palette.length];
+        const d = this._buildContourPath(m.aligned_contour_cents || [], w, h, padX, padY, yMin, yMax);
+        return `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.7" opacity="0.88"><title>#${m.rank} (${m.voice}) ${m.t_start.toFixed(2)}s–${m.t_end.toFixed(2)}s · MAE ${m.dtw_mae_cents.toFixed(1)}¢</title></path>`;
+      })
+      .join("");
+
+    const qPath = this._buildContourPath(query.aligned_contour_cents || [], w, h, padX, padY, yMin, yMax);
+
+    svgWrap.innerHTML =
+      `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">` +
+        guides.join("") +
+        matchPaths +
+        `<path d="${qPath}" fill="none" stroke="#F8FAFC" stroke-width="2.4"/>` +
+        `<text x="${padX}" y="${h - 3}" fill="#64748B" font-size="9" font-family="JetBrains Mono, Consolas, monospace">0%</text>` +
+        `<text x="${(w / 2).toFixed(1)}" y="${h - 3}" text-anchor="middle" fill="#64748B" font-size="9" font-family="JetBrains Mono, Consolas, monospace">Normalized Sangati Progress (50%)</text>` +
+        `<text x="${w - padX}" y="${h - 3}" text-anchor="end" fill="#64748B" font-size="9" font-family="JetBrains Mono, Consolas, monospace">100%</text>` +
+      `</svg>`;
+  }
+
+  _extractPhaseStatsFromPoints(pts, durationSec) {
+    if (!pts || pts.length === 0) {
+      return { excursionCents: null, peakVelCps: null, durationSec };
+    }
+    const cSorted = pts.map((p) => p.c).sort((a, b) => a - b);
+    const vSorted = pts.map((p) => Math.abs(p.dc_dt)).sort((a, b) => a - b);
+    const excursionCents = cSorted.length >= 4
+      ? quantileSorted(cSorted, 0.95) - quantileSorted(cSorted, 0.05)
+      : cSorted[cSorted.length - 1] - cSorted[0];
+    const peakVelCps = quantileSorted(vSorted, 0.95);
+    return { excursionCents, peakVelCps, durationSec };
+  }
+
+  _pinCurrentPhaseGhost() {
+    const m = this.currentPhraseMetrics;
+    if (!m) return;
+    const filter = this.phaseView.voiceFilter;
+    let voice = filter === "violin" ? "violin" : "vocal";
+    let pts = (m[voice] && m[voice].phase_portrait) || [];
+    if (pts.length < 2) {
+      voice = voice === "vocal" ? "violin" : "vocal";
+      pts = (m[voice] && m[voice].phase_portrait) || [];
+    }
+    if (pts.length < 2) return;
+
+    const stats = this._extractPhaseStatsFromPoints(pts, m.duration_s);
+    this._applyPinnedGhost({
+      pts,
+      label: `Ghost (${voice === "violin" ? "VLN" : "VCL"} ${m.start_s.toFixed(1)}–${m.end_s.toFixed(1)}s)`,
+      voice,
+      tStart: m.start_s,
+      tEnd: m.end_s,
+      excursionCents: stats.excursionCents,
+      peakVelCps: stats.peakVelCps,
+      durationSec: m.duration_s,
+    });
+  }
+
+  _pinMotifMatchGhost(match) {
+    if (!this.analysisData || !match) return;
+    const vData = this.analysisData[match.voice];
+    const times = this.analysisData.time_s || [];
+    if (!vData || !times.length) return;
+
+    const cents = vData.cents_smooth || vData.cents || [];
+    const vel = vData.velocity_cps || [];
+    const voiced = vData.voiced || [];
+    const pts = [];
+    for (let i = 0; i < times.length; i++) {
+      const t = times[i];
+      if (t < match.t_start || t > match.t_end) continue;
+      if (!voiced[i]) continue;
+      const c = cents[i];
+      const v = vel[i];
+      if (c === null || c === undefined || v === null || v === undefined) continue;
+      pts.push({ t, c: c - 1200 * (match.octave_offset || 0), dc_dt: v });
+    }
+    if (pts.length < 2) return;
+
+    const stats = this._extractPhaseStatsFromPoints(pts, match.duration_sec);
+    this._applyPinnedGhost({
+      pts,
+      label: `Ghost (#${match.rank} ${match.voice === "violin" ? "VLN" : "VCL"} ${match.t_start.toFixed(1)}–${match.t_end.toFixed(1)}s)`,
+      voice: match.voice,
+      tStart: match.t_start,
+      tEnd: match.t_end,
+      excursionCents: stats.excursionCents,
+      peakVelCps: stats.peakVelCps,
+      durationSec: match.duration_sec,
+    });
+  }
+
+  _applyPinnedGhost(ghostObj) {
+    this.pinnedGhost = ghostObj;
+    this.phaseView.setGhost(ghostObj);
+    if (this.el.pinGhostBtn) this.el.pinGhostBtn.classList.add("pinned");
+    if (this.el.clearGhostBtn) this.el.clearGhostBtn.classList.remove("hidden");
+    if (this.el.phaseGhostBar) this.el.phaseGhostBar.classList.remove("hidden");
+    if (this.el.ghostLegendLabel) this.el.ghostLegendLabel.textContent = ghostObj.label;
+    this._updateGhostDeltaReadout();
+  }
+
+  _clearPhaseGhost() {
+    this.pinnedGhost = null;
+    this.phaseView.clearGhost();
+    if (this.el.pinGhostBtn) this.el.pinGhostBtn.classList.remove("pinned");
+    if (this.el.clearGhostBtn) this.el.clearGhostBtn.classList.add("hidden");
+    if (this.el.phaseGhostBar) this.el.phaseGhostBar.classList.add("hidden");
+  }
+
+  _updateGhostDeltaReadout() {
+    if (!this.pinnedGhost || !this.el.ghostDeltaReadout) return;
+    const m = this.currentPhraseMetrics;
+    if (!m) {
+      this.el.ghostDeltaReadout.textContent = "Span Δ — · Peak Vel Δ — · Dur Δ —";
+      return;
+    }
+
+    const activeVoice = this.pinnedGhost.voice === "violin" && (m.violin?.phase_portrait?.length || 0) >= 2
+      ? "violin"
+      : (m.vocal?.phase_portrait?.length || 0) >= 2
+        ? "vocal"
+        : "violin";
+    const activePts = (m[activeVoice] && m[activeVoice].phase_portrait) || [];
+    const activeStats = this._extractPhaseStatsFromPoints(activePts, m.duration_s);
+
+    const fmtDelta = (cur, base, digits = 0, unit = "") => {
+      if (cur === null || base === null || !Number.isFinite(cur) || !Number.isFinite(base)) return "—";
+      const d = cur - base;
+      return `${d >= 0 ? "+" : ""}${d.toFixed(digits)}${unit}`;
+    };
+
+    const spanD = fmtDelta(activeStats.excursionCents, this.pinnedGhost.excursionCents, 0, "¢");
+    const velD = fmtDelta(activeStats.peakVelCps, this.pinnedGhost.peakVelCps, 0, " ¢/s");
+    const durD = fmtDelta(activeStats.durationSec, this.pinnedGhost.durationSec, 2, "s");
+    this.el.ghostDeltaReadout.textContent = `Span Δ ${spanD} · Peak Vel Δ ${velD} · Dur Δ ${durD}`;
   }
 }
 

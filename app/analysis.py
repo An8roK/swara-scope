@@ -33,6 +33,7 @@ from core.gamaka import (
     summarize_macro_states,
 )
 from core.interplay import compute_interplay
+from core.motif_search import search_motifs
 from core.pitch import hz_to_note_and_kattai
 from core.raga_analytics import compute_raga_profile
 
@@ -743,6 +744,88 @@ def compute_interplay_payload(
         _INTERPLAY_CACHE.pop(next(iter(_INTERPLAY_CACHE)))
     _INTERPLAY_CACHE[cache_key] = payload
     return payload
+
+
+def compute_motif_search_payload(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    voice: str = "vocal",
+    target_voices: list[str] | None = None,
+    t_start: float,
+    t_end: float,
+    top_k: int = 8,
+    max_mae_cents: float = 160.0,
+    octave_invariant: bool = True,
+    tonic_hz: float | None = None,
+) -> dict[str, Any]:
+    """Run Subsequence DTW motif search across cached vocal/violin contours."""
+    valid_voices = {"vocal", "violin"}
+    q_voice = voice.strip().lower()
+    if q_voice not in valid_voices:
+        raise ValueError(f"Unsupported voice '{voice}'. Expected 'vocal' or 'violin'.")
+
+    raw_targets = ["vocal", "violin"] if target_voices is None else target_voices
+    if not raw_targets:
+        raise ValueError("target_voices must contain at least one voice ('vocal' or 'violin').")
+
+    norm_targets: list[str] = []
+    for tv in raw_targets:
+        tv_norm = str(tv).strip().lower()
+        if tv_norm not in valid_voices:
+            raise ValueError(f"Unsupported target voice '{tv}'. Expected 'vocal' or 'violin'.")
+        if tv_norm not in norm_targets:
+            norm_targets.append(tv_norm)
+
+    if not math.isfinite(t_start) or not math.isfinite(t_end) or t_start < 0.0 or t_end <= t_start:
+        raise ValueError(f"Invalid query window [{t_start}, {t_end}]: require 0 <= t_start < t_end.")
+    if top_k < 1 or top_k > 25:
+        raise ValueError(f"top_k must be between 1 and 25, got {top_k}.")
+    if not math.isfinite(max_mae_cents) or max_mae_cents <= 0.0:
+        raise ValueError(f"max_mae_cents must be > 0, got {max_mae_cents}.")
+
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
+
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    eff_tonic_hz = float(tonic_hz) if (tonic_hz is not None and tonic_hz > 0.0) else base_tonic_hz
+
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    if times.size >= 2:
+        diffs = np.diff(times)
+        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+        hop_ms = float(np.median(pos_diffs) * 1000.0) if pos_diffs.size > 0 else 10.0
+    else:
+        hop_ms = 10.0
+
+    def _masked_track(v_key: str) -> np.ndarray:
+        raw_c = df[f"{v_key}_cents"].to_numpy(dtype=np.float64)
+        shifted, _ = _apply_tonic_shift(raw_c, base_tonic_hz, eff_tonic_hz)
+        voiced = df[f"{v_key}_voiced"].to_numpy(dtype=bool) & np.isfinite(shifted)
+        return np.where(voiced, shifted, np.nan)
+
+    tracks: dict[str, np.ndarray] = {}
+    for v_key in set([q_voice, *norm_targets]):
+        tracks[v_key] = _masked_track(v_key)
+
+    target_map = {v_key: tracks[v_key] for v_key in norm_targets}
+    res = search_motifs(
+        tracks[q_voice],
+        target_map,
+        query_t_start=float(t_start),
+        query_t_end=float(t_end),
+        query_voice=q_voice,
+        hop_ms=hop_ms,
+        top_k=int(top_k),
+        max_mae_cents=float(max_mae_cents),
+        octave_invariant=bool(octave_invariant),
+    )
+    return {
+        "clip_id": clip_id,
+        "tonic_hz": round(eff_tonic_hz, 3),
+        **res.to_dict(),
+    }
 
 
 def build_clip_analysis_payload(

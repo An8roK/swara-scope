@@ -167,6 +167,8 @@ class SwaraCanvasView {
     this.loopStart = null;
     this.loopEnd = null;
     this.hoverPos = null;
+    this.motifMatches = [];
+    this.activeMotifRank = null;
 
     // Interaction state
     this._dragMode = null; // "create" | "resize-left" | "resize-right" | "pan"
@@ -248,6 +250,12 @@ class SwaraCanvasView {
   setLoop(startS, endS) {
     this.loopStart = startS;
     this.loopEnd = endS;
+    this.render();
+  }
+
+  setMotifMatches(matches, activeRank = null) {
+    this.motifMatches = Array.isArray(matches) ? matches : [];
+    this.activeMotifRank = activeRank;
     this.render();
   }
 
@@ -368,6 +376,7 @@ class SwaraCanvasView {
       ctx.rect(this.padLeft, this.padTop, this.plotWidth(), this.plotHeight());
       ctx.clip();
 
+      this._drawMotifBrackets(ctx);
       this._drawLoopHighlight(ctx);
 
       if (this.showViolin) {
@@ -483,6 +492,55 @@ class SwaraCanvasView {
     ctx.textBaseline = "top";
     ctx.font = '10px "Inter", sans-serif';
     ctx.fillText("SWARA / CENTS", 8, 7);
+  }
+
+  _drawMotifBrackets(ctx) {
+    if (!this.motifMatches || this.motifMatches.length === 0) return;
+
+    const plotTop = this.padTop;
+    const plotH = this.plotHeight();
+    ctx.font = '700 9.5px "JetBrains Mono", Consolas, monospace';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+
+    for (const m of this.motifMatches) {
+      if (m.t_end < this.tMin || m.t_start > this.tMax) continue;
+      const x1 = this.timeToX(m.t_start);
+      const x2 = this.timeToX(m.t_end);
+      const left = Math.min(x1, x2);
+      const width = Math.max(2, Math.abs(x2 - x1));
+      const isSelected = this.activeMotifRank === m.rank;
+      const isViolin = m.voice === "violin";
+      const rgb = isViolin ? "45, 212, 191" : "245, 176, 65";
+
+      // Subtle vertical shaded bracket region
+      ctx.fillStyle = `rgba(${rgb}, ${isSelected ? "0.14" : "0.06"})`;
+      ctx.fillRect(left, plotTop, width, plotH);
+
+      // Top horizontal bracket & end ticks
+      const brY = plotTop + 2.5;
+      ctx.strokeStyle = `rgba(${rgb}, ${isSelected ? "0.95" : "0.62"})`;
+      ctx.lineWidth = isSelected ? 2 : 1.3;
+      ctx.beginPath();
+      ctx.moveTo(left + 0.5, brY + 7);
+      ctx.lineTo(left + 0.5, brY);
+      ctx.lineTo(left + width - 0.5, brY);
+      ctx.lineTo(left + width - 0.5, brY + 7);
+      ctx.stroke();
+
+      // Compact rank pill (#1, #2, ...)
+      const badgeTxt = `#${m.rank}`;
+      const badgeW = ctx.measureText(badgeTxt).width + 8;
+      const badgeX = Math.max(this.padLeft + 2, left + 2);
+      const badgeY = plotTop + 6;
+      ctx.fillStyle = isSelected ? `rgba(${rgb}, 0.92)` : `rgba(11, 14, 20, 0.88)`;
+      ctx.fillRect(badgeX, badgeY, badgeW, 13);
+      ctx.strokeStyle = `rgba(${rgb}, 0.78)`;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(badgeX + 0.5, badgeY + 0.5, badgeW - 1, 12);
+      ctx.fillStyle = isSelected ? "#0B0E14" : `rgb(${rgb})`;
+      ctx.fillText(badgeTxt, badgeX + 4, badgeY + 7);
+    }
   }
 
   _drawLoopHighlight(ctx) {

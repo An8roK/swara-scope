@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from app.analysis import (
     build_clip_analysis_payload,
     compute_interplay_payload,
+    compute_motif_search_payload,
     compute_phrase_metrics_payload,
     compute_raga_profile_payload,
     compute_span_features_for_clip,
@@ -66,6 +67,20 @@ class PhraseMetricsRequest(BaseModel):
     end_s: float = Field(..., gt=0.0, description="Loop end time in seconds")
     tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
     raga: str | None = Field(default=None, description="Optional raga key for raga-rail gamaka segmentation")
+
+
+class MotifSearchRequest(BaseModel):
+    voice: str = Field(default="vocal", description="Query voice ('vocal' or 'violin')")
+    target_voices: list[str] = Field(
+        default_factory=lambda: ["vocal", "violin"],
+        description="Target voices to search across",
+    )
+    t_start: float = Field(..., description="Query start time in seconds")
+    t_end: float = Field(..., description="Query end time in seconds")
+    top_k: int = Field(default=8, description="Max number of matches (1..25)")
+    max_mae_cents: float = Field(default=160.0, description="DTW MAE upper bound in cents")
+    octave_invariant: bool = Field(default=True, description="Search octave offsets (-1, 0, +1)")
+    tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
 
 
 class AnnotationCreateRequest(BaseModel):
@@ -291,6 +306,27 @@ def create_api_router(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/clips/{clip_id}/motif_search")
+    async def post_motif_search(clip_id: str, body: MotifSearchRequest) -> dict[str, Any]:
+        _validate_clip_id(clip_id, resolved_cache)
+        try:
+            return compute_motif_search_payload(
+                resolved_cache,
+                clip_id,
+                voice=body.voice,
+                target_voices=body.target_voices,
+                t_start=body.t_start,
+                t_end=body.t_end,
+                top_k=body.top_k,
+                max_mae_cents=body.max_mae_cents,
+                octave_invariant=body.octave_invariant,
+                tonic_hz=body.tonic_hz,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to run motif search: {exc}") from exc
 
     @router.post("/annotations", status_code=201)
     async def post_annotation(body: AnnotationCreateRequest) -> dict[str, Any]:
