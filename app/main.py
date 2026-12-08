@@ -25,6 +25,7 @@ def create_app(
     cache_dir: str | Path | None = None,
     model_dir: str | Path | None = None,
     annotations_path: str | Path | None = None,
+    voice_overrides_path: str | Path | None = None,
 ) -> FastAPI:
     """Create and configure the SwaraScope FastAPI workbench application."""
     resolved_cache = Path(cache_dir) if cache_dir is not None else (REPO_ROOT / ".cache")
@@ -34,6 +35,11 @@ def create_app(
         if annotations_path is not None
         else (REPO_ROOT / "data" / "annotations.jsonl")
     )
+    resolved_voice_overrides = (
+        Path(voice_overrides_path)
+        if voice_overrides_path is not None
+        else (REPO_ROOT / "data" / "voice_overrides.jsonl")
+    )
 
     application = FastAPI(
         title=f"{__brand__} Interactive Visual Workbench",
@@ -41,7 +47,14 @@ def create_app(
         description="Headless Dual-Voice Microtonal Pitch & Gamaka Analysis Workbench for Carnatic Music",
     )
 
-    application.include_router(create_api_router(resolved_cache, resolved_models, resolved_annotations))
+    application.include_router(
+        create_api_router(
+            resolved_cache,
+            resolved_models,
+            resolved_annotations,
+            resolved_voice_overrides,
+        )
+    )
 
     if STATIC_DIR.is_dir():
         application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

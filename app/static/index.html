@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.5.1</span>
+          <span class="brand-badge">v0.5.2</span>
         </div>
       </div>
 
@@ -84,6 +84,10 @@
         <button id="toggleViolinBtn" class="voice-pill violin active" type="button">
           <span class="dot"></span>Violin <span id="violinCovLabel" class="cov-val">--%</span>
         </button>
+        <button id="autoReattributeBtn" class="bleed-fix-pill active" type="button" aria-pressed="true" title="Auto-Fix Violin Bleed: active">
+          <span>Auto-Fix Violin Bleed</span>
+          <span id="bleedFixCountBadge" class="bleed-count hidden">0</span>
+        </button>
       </div>
 
       <div class="control-group">
@@ -114,7 +118,13 @@
       </div>
 
       <div class="control-group right-aligned">
-        <div class="motif-toolbar" aria-label="Motif finder controls">
+        <div class="motif-toolbar" aria-label="Selection and motif finder controls">
+          <button id="flipVoiceBtn" class="voice-flip-btn" type="button" disabled title="Flip Vocal ↔ Violin attribution for the active selection">
+            Flip Vocal ↔ Violin
+          </button>
+          <button id="resetFlipsBtn" class="voice-flip-reset-btn hidden" type="button" title="Reset manual voice flips for this clip">
+            Reset Flips
+          </button>
           <button id="findSimilarBtn" class="motif-search-btn" type="button" disabled title="Find recurring motifs / sangatis matching the active selection">
             Find Similar
           </button>

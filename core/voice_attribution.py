@@ -1,0 +1,642 @@
+"""Phrase-Level Timbre Re-Attribution Engine for Violin Bleed (SwaraScope v0.5.2).
+
+Pure headless DSP/statistics module (stdlib + numpy + scipy only) that detects
+solo Carnatic violin phrases misrouted into the vocal stem by Western vocal
+separators and re-attributes them non-destructively at the pitch-contour level:
+
+1. Pitch-jump-aware phrase segmentation (> 450c splits, <= 120 ms gap bridging).
+2. Physical STFT timbre & cross-stem harmonic extraction (spectral centroid,
+   85% energy rolloff, 2.5-7.5 kHz vs. 0.2-1.5 kHz high-mid ratio, and
+   narrowband k*f0 harmonic bleed ratio).
+3. Deterministic 2-means bimodal clustering with strict physical separation
+   gates, optional confirmed-violin anchor verification, and per-phrase
+   non-duet collision guards (never overwrites a distinct simultaneous violin).
+4. Clean contour transfer + finite JSON-safe telemetry report.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from scipy.signal import stft
+
+
+def _safe_float(val: float | None, decimals: int | None = None) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        return None
+    return round(f, decimals) if decimals is not None else f
+
+
+@dataclass(frozen=True)
+class PhraseTimbreFeature:
+    """Aggregated physical timbre telemetry for one vocal-stem pitch phrase."""
+
+    phrase_idx: int
+    i_start: int
+    i_end: int
+    t_start: float
+    t_end: float
+    duration_sec: float
+    n_voiced: int
+    median_cents: float
+    spectral_centroid_hz: float
+    spectral_rolloff85_hz: float
+    high_mid_ratio_db: float
+    violin_harm_ratio_db: float | None
+    cluster: str
+    reattributed: bool
+    skip_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "phrase_idx": int(self.phrase_idx),
+            "i_start": int(self.i_start),
+            "i_end": int(self.i_end),
+            "t_start": _safe_float(self.t_start, 3),
+            "t_end": _safe_float(self.t_end, 3),
+            "duration_sec": _safe_float(self.duration_sec, 3),
+            "n_voiced": int(self.n_voiced),
+            "median_cents": _safe_float(self.median_cents, 2),
+            "spectral_centroid_hz": _safe_float(self.spectral_centroid_hz, 1),
+            "spectral_rolloff85_hz": _safe_float(self.spectral_rolloff85_hz, 1),
+            "high_mid_ratio_db": _safe_float(self.high_mid_ratio_db, 2),
+            "violin_harm_ratio_db": _safe_float(self.violin_harm_ratio_db, 2),
+            "cluster": self.cluster,
+            "reattributed": bool(self.reattributed),
+            "skip_reason": self.skip_reason,
+        }
+
+
+@dataclass(frozen=True)
+class ReattributionReport:
+    """Clip-level audit trail for violin-bleed phrase re-attribution."""
+
+    applied: bool
+    phrases_evaluated: int
+    phrases_reattributed: int
+    vocal_voiced_pct_before: float
+    vocal_voiced_pct_after: float
+    violin_voiced_pct_before: float
+    violin_voiced_pct_after: float
+    cluster_separation_z: float | None
+    delta_high_mid_ratio_db: float | None
+    delta_rolloff85_hz: float | None
+    delta_centroid_hz: float | None
+    delta_violin_harm_db: float | None
+    anchor_frames: int
+    phrases: tuple[PhraseTimbreFeature, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "applied": bool(self.applied),
+            "phrases_evaluated": int(self.phrases_evaluated),
+            "phrases_reattributed": int(self.phrases_reattributed),
+            "vocal_voiced_pct_before": _safe_float(self.vocal_voiced_pct_before, 2) or 0.0,
+            "vocal_voiced_pct_after": _safe_float(self.vocal_voiced_pct_after, 2) or 0.0,
+            "violin_voiced_pct_before": _safe_float(self.violin_voiced_pct_before, 2) or 0.0,
+            "violin_voiced_pct_after": _safe_float(self.violin_voiced_pct_after, 2) or 0.0,
+            "cluster_separation_z": _safe_float(self.cluster_separation_z, 3),
+            "delta_high_mid_ratio_db": _safe_float(self.delta_high_mid_ratio_db, 2),
+            "delta_rolloff85_hz": _safe_float(self.delta_rolloff85_hz, 1),
+            "delta_centroid_hz": _safe_float(self.delta_centroid_hz, 1),
+            "delta_violin_harm_db": _safe_float(self.delta_violin_harm_db, 2),
+            "anchor_frames": int(self.anchor_frames),
+            "phrases": [p.to_dict() for p in self.phrases],
+        }
+
+
+@dataclass(frozen=True)
+class VoiceAttributionResult:
+    """Re-attributed pitch contours plus full diagnostic report."""
+
+    vocal_cents: np.ndarray
+    violin_cents: np.ndarray
+    report: ReattributionReport
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.report.to_dict()
+
+
+def _to_mono(audio: np.ndarray | None) -> np.ndarray | None:
+    if audio is None:
+        return None
+    arr = np.asarray(audio, dtype=np.float64)
+    if arr.size == 0:
+        return None
+    if arr.ndim > 1:
+        # Handle either (samples, channels) or (channels, samples)
+        if arr.shape[0] <= 4 and arr.shape[1] > arr.shape[0]:
+            arr = np.mean(arr, axis=0)
+        else:
+            arr = np.mean(arr, axis=1)
+    return arr.reshape(-1)
+
+
+def _segment_pitch_jump_phrases(
+    cents: np.ndarray,
+    *,
+    hop_ms: float,
+    max_bridge_ms: float = 120.0,
+    max_jump_cents: float = 450.0,
+) -> list[tuple[int, int]]:
+    """Segment voiced frames into phrases, bridging <= 120 ms gaps unless pitch jumps > 450c."""
+    voiced_idxs = np.flatnonzero(np.isfinite(cents))
+    if voiced_idxs.size == 0:
+        return []
+
+    max_bridge_frames = max(0, int(round(max_bridge_ms / hop_ms)))
+    phrases: list[tuple[int, int]] = []
+
+    p_start = int(voiced_idxs[0])
+    prev_i = p_start
+    prev_c = float(cents[p_start])
+
+    for idx_val in voiced_idxs[1:]:
+        cur_i = int(idx_val)
+        cur_c = float(cents[cur_i])
+        gap_frames = cur_i - prev_i - 1
+        jump_c = abs(cur_c - prev_c)
+
+        if gap_frames <= max_bridge_frames and jump_c <= max_jump_cents:
+            prev_i = cur_i
+            prev_c = cur_c
+        else:
+            phrases.append((p_start, prev_i + 1))
+            p_start = cur_i
+            prev_i = cur_i
+            prev_c = cur_c
+
+    phrases.append((p_start, prev_i + 1))
+    return phrases
+
+
+def _compute_stft_mag(
+    mono: np.ndarray,
+    *,
+    sr: int,
+    hop_ms: float,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Compute magnitude STFT aligned with ``hop_ms`` returning ``(freqs, mag, hop_samples)``."""
+    hop_samples = max(1, int(round(float(sr) * hop_ms / 1000.0)))
+    target_nperseg = 2048 if sr >= 32000 else (1024 if sr >= 14000 else 512)
+    nperseg = max(hop_samples * 2, min(target_nperseg, max(256, int(2 ** math.floor(math.log2(max(256, mono.size)))))))
+    nperseg = max(nperseg, hop_samples + 1)
+    noverlap = max(0, nperseg - hop_samples)
+
+    freqs, _, zxx = stft(
+        mono,
+        fs=float(sr),
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        boundary="zeros",
+        padded=True,
+    )
+    return np.asarray(freqs, dtype=np.float64), np.abs(zxx).astype(np.float64), hop_samples
+
+
+def _frame_timbre_metrics(
+    freqs: np.ndarray,
+    mag: np.ndarray,
+    frame_idxs: np.ndarray,
+    *,
+    sr: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-frame (centroid_hz, rolloff85_hz, high_mid_ratio_db) on STFT magnitude."""
+    eps = 1e-12
+    n_t = mag.shape[1]
+    cols = np.clip(frame_idxs, 0, max(0, n_t - 1))
+
+    f_hi = min(8000.0, 0.45 * float(sr))
+    f_hm_hi = min(7500.0, 0.45 * float(sr))
+    full_mask = (freqs >= 200.0) & (freqs <= f_hi)
+    low_mask = (freqs >= 200.0) & (freqs <= 1500.0)
+    high_mask = (freqs >= 2500.0) & (freqs <= f_hm_hi)
+
+    f_full = freqs[full_mask]
+    m_full = mag[full_mask][:, cols]  # (F_full, K)
+    p_full = m_full * m_full
+
+    # Spectral centroid (magnitude-weighted mean frequency)
+    mag_sum = np.sum(m_full, axis=0)
+    centroid = np.where(
+        mag_sum > eps,
+        np.sum(f_full[:, None] * m_full, axis=0) / np.maximum(mag_sum, eps),
+        0.0,
+    )
+
+    # Spectral rolloff 85% (frequency below which 85% of band energy sits)
+    cum_pwr = np.cumsum(p_full, axis=0)
+    tot_pwr = cum_pwr[-1] if cum_pwr.shape[0] > 0 else np.zeros(cols.size, dtype=np.float64)
+    thresh = 0.85 * tot_pwr
+    rolloff = np.zeros(cols.size, dtype=np.float64)
+    if f_full.size > 0:
+        # First bin index where cumulative energy >= 85% of total energy
+        exceeded = cum_pwr >= thresh[None, :]
+        first_bin = np.argmax(exceeded, axis=0)
+        rolloff = np.where(tot_pwr > eps, f_full[first_bin], 0.0)
+
+    # High-mid vs. low-mid energy ratio in dB
+    p_low = np.sum(mag[low_mask][:, cols] ** 2, axis=0) if np.any(low_mask) else np.zeros(cols.size)
+    p_high = np.sum(mag[high_mask][:, cols] ** 2, axis=0) if np.any(high_mask) else np.zeros(cols.size)
+    hm_ratio_db = 10.0 * np.log10((p_high + eps) / (p_low + eps))
+
+    return centroid, rolloff, hm_ratio_db
+
+
+def _frame_harmonic_bleed_ratio_db(
+    freqs: np.ndarray,
+    mag_voc: np.ndarray,
+    mag_vln: np.ndarray,
+    frame_idxs: np.ndarray,
+    cents_vals: np.ndarray,
+    *,
+    tonic_hz: float,
+) -> np.ndarray:
+    """Compute narrowband k*f0 (k=1..5, +/-1 bin) harmonic energy ratio: violin vs. vocal (dB)."""
+    eps = 1e-12
+    n_f = freqs.size
+    df = float(freqs[1] - freqs[0]) if n_f >= 2 else 1.0
+    t_voc_max = mag_voc.shape[1] - 1
+    t_vln_max = mag_vln.shape[1] - 1
+
+    f0_vals = tonic_hz * np.power(2.0, cents_vals / 1200.0)
+    out = np.empty(frame_idxs.size, dtype=np.float64)
+
+    for idx in range(frame_idxs.size):
+        col_voc = int(min(max(0, frame_idxs[idx]), t_voc_max))
+        col_vln = int(min(max(0, frame_idxs[idx]), t_vln_max))
+        f0 = float(f0_vals[idx])
+        e_voc = 0.0
+        e_vln = 0.0
+        for k in range(1, 6):
+            center_bin = int(round((k * f0) / df))
+            lo_b = max(0, center_bin - 1)
+            hi_b = min(n_f, center_bin + 2)
+            if lo_b >= hi_b:
+                continue
+            v_slice = mag_voc[lo_b:hi_b, col_voc]
+            a_slice = mag_vln[lo_b:hi_b, col_vln]
+            e_voc += float(np.dot(v_slice, v_slice))
+            e_vln += float(np.dot(a_slice, a_slice))
+        out[idx] = 10.0 * math.log10((e_vln + eps) / (e_voc + eps))
+    return out
+
+
+def _deterministic_2means(
+    z_mat: np.ndarray,
+    hm_vals: np.ndarray,
+    ro_vals: np.ndarray,
+    *,
+    max_iter: int = 30,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Deterministic 2-means seeded at lowest/highest high-mid ratio; cluster 1 is brighter."""
+    seed_dark = int(np.argmin(hm_vals))
+    seed_bright = int(np.argmax(hm_vals))
+    if seed_dark == seed_bright:
+        return np.zeros(z_mat.shape[0], dtype=np.int8), z_mat[0].copy(), z_mat[0].copy()
+
+    c0 = z_mat[seed_dark].copy()
+    c1 = z_mat[seed_bright].copy()
+    labels = np.zeros(z_mat.shape[0], dtype=np.int8)
+
+    for _ in range(max_iter):
+        d0 = np.sum((z_mat - c0[None, :]) ** 2, axis=1)
+        d1 = np.sum((z_mat - c1[None, :]) ** 2, axis=1)
+        next_labels = (d1 < d0).astype(np.int8)
+        if np.array_equal(next_labels, labels) and _ > 0:
+            break
+        labels = next_labels
+        if not np.any(labels == 0) or not np.any(labels == 1):
+            break
+        c0 = np.mean(z_mat[labels == 0], axis=0)
+        c1 = np.mean(z_mat[labels == 1], axis=0)
+
+    # Guarantee label 0 = darker (vocal), label 1 = brighter (violin candidate)
+    if np.any(labels == 0) and np.any(labels == 1):
+        hm0 = float(np.median(hm_vals[labels == 0]))
+        hm1 = float(np.median(hm_vals[labels == 1]))
+        ro0 = float(np.median(ro_vals[labels == 0]))
+        ro1 = float(np.median(ro_vals[labels == 1]))
+        if (hm0 > hm1) or (abs(hm0 - hm1) < 1e-6 and ro0 > ro1):
+            labels = (1 - labels).astype(np.int8)
+            c0, c1 = c1, c0
+
+    return labels, c0, c1
+
+
+def _passes_non_duet_guard(
+    voc_slice: np.ndarray,
+    vln_slice: np.ndarray,
+    *,
+    min_unvoiced_frac: float = 0.75,
+    max_dup_median_cents: float = 40.0,
+) -> bool:
+    """Allow transfer only when violin stem is >= 75% unvoiced or matches vocal within 40c."""
+    if vln_slice.size == 0:
+        return False
+    vln_ok = np.isfinite(vln_slice)
+    unvoiced_frac = float(np.mean(~vln_ok))
+    if unvoiced_frac >= min_unvoiced_frac:
+        return True
+
+    co_ok = vln_ok & np.isfinite(voc_slice)
+    if not np.any(co_ok):
+        return True
+    med_diff = float(np.median(np.abs(vln_slice[co_ok] - voc_slice[co_ok])))
+    return med_diff <= max_dup_median_cents
+
+
+def reattribute_violin_bleed(
+    vocal_cents: np.ndarray,
+    violin_cents: np.ndarray,
+    vocal_audio: np.ndarray | None,
+    violin_audio: np.ndarray | None,
+    sr: int,
+    tonic_hz: float,
+    *,
+    hop_ms: float = 10.0,
+    min_phrase_ms: float = 150.0,
+    max_bridge_ms: float = 120.0,
+    max_jump_cents: float = 450.0,
+    min_candidate_phrases: int = 4,
+    min_cluster_sep_z: float = 1.3,
+    min_delta_hm_db: float = 4.0,
+    min_delta_rolloff_hz: float = 750.0,
+    min_delta_vharm_db: float = 5.0,
+    min_anchor_frames: int = 15,
+) -> VoiceAttributionResult:
+    """Detect and re-attribute solo violin phrases misrouted into the vocal stem."""
+    voc_in = np.asarray(vocal_cents, dtype=np.float64).reshape(-1)
+    vln_in = np.asarray(violin_cents, dtype=np.float64).reshape(-1)
+    n = int(min(voc_in.size, vln_in.size))
+    voc_out = voc_in[:n].copy()
+    vln_out = vln_in[:n].copy()
+
+    voc_pct_before = round(100.0 * float(np.mean(np.isfinite(voc_out))), 2) if n > 0 else 0.0
+    vln_pct_before = round(100.0 * float(np.mean(np.isfinite(vln_out))), 2) if n > 0 else 0.0
+
+    def _unchanged(
+        phrases: list[PhraseTimbreFeature] | None = None,
+        *,
+        phrases_eval: int = 0,
+        sep_z: float | None = None,
+        d_hm: float | None = None,
+        d_ro: float | None = None,
+        d_ce: float | None = None,
+        d_vh: float | None = None,
+        anchor_n: int = 0,
+    ) -> VoiceAttributionResult:
+        rep = ReattributionReport(
+            applied=False,
+            phrases_evaluated=phrases_eval,
+            phrases_reattributed=0,
+            vocal_voiced_pct_before=voc_pct_before,
+            vocal_voiced_pct_after=voc_pct_before,
+            violin_voiced_pct_before=vln_pct_before,
+            violin_voiced_pct_after=vln_pct_before,
+            cluster_separation_z=sep_z,
+            delta_high_mid_ratio_db=d_hm,
+            delta_rolloff85_hz=d_ro,
+            delta_centroid_hz=d_ce,
+            delta_violin_harm_db=d_vh,
+            anchor_frames=anchor_n,
+            phrases=tuple(phrases or ()),
+        )
+        return VoiceAttributionResult(vocal_cents=voc_out, violin_cents=vln_out, report=rep)
+
+    voc_mono = _to_mono(vocal_audio)
+    vln_mono = _to_mono(violin_audio)
+    if n == 0 or voc_mono is None or sr <= 0 or tonic_hz <= 0.0:
+        return _unchanged()
+
+    # Stage 1: Pitch-jump-aware phrase segmentation
+    raw_phrases = _segment_pitch_jump_phrases(
+        voc_out,
+        hop_ms=hop_ms,
+        max_bridge_ms=max_bridge_ms,
+        max_jump_cents=max_jump_cents,
+    )
+    if not raw_phrases:
+        return _unchanged()
+
+    hop_s = hop_ms / 1000.0
+    min_phrase_frames = max(2, int(round(min_phrase_ms / hop_ms)))
+
+    candidate_spans: list[tuple[int, int]] = []
+    short_blips: list[tuple[int, int]] = []
+    for p_s, p_e in raw_phrases:
+        n_v = int(np.count_nonzero(np.isfinite(voc_out[p_s:p_e])))
+        if (p_e - p_s) >= min_phrase_frames and n_v >= 5:
+            candidate_spans.append((p_s, p_e))
+        else:
+            short_blips.append((p_s, p_e))
+
+    if len(candidate_spans) < min_candidate_phrases:
+        return _unchanged(phrases_eval=len(candidate_spans))
+
+    # Stage 2: STFT physical timbre & cross-stem harmonic bleed features
+    freqs, mag_voc, _ = _compute_stft_mag(voc_mono, sr=sr, hop_ms=hop_ms)
+    has_vln_audio = vln_mono is not None and float(np.max(np.abs(vln_mono))) > 1e-7
+    mag_vln = _compute_stft_mag(vln_mono, sr=sr, hop_ms=hop_ms)[1] if has_vln_audio else None
+
+    raw_feats: list[dict[str, Any]] = []
+    for idx, (p_s, p_e) in enumerate(candidate_spans):
+        seg = voc_out[p_s:p_e]
+        rel_v = np.flatnonzero(np.isfinite(seg))
+        abs_v = rel_v + p_s
+        c_vals = seg[rel_v]
+
+        cent_f, roll_f, hm_f = _frame_timbre_metrics(freqs, mag_voc, abs_v, sr=sr)
+        vh_med: float | None = None
+        if mag_vln is not None:
+            vh_f = _frame_harmonic_bleed_ratio_db(
+                freqs,
+                mag_voc,
+                mag_vln,
+                abs_v,
+                c_vals,
+                tonic_hz=tonic_hz,
+            )
+            vh_med = float(np.median(vh_f))
+
+        raw_feats.append(
+            {
+                "phrase_idx": idx,
+                "i_start": p_s,
+                "i_end": p_e,
+                "t_start": p_s * hop_s,
+                "t_end": p_e * hop_s,
+                "duration_sec": (p_e - p_s) * hop_s,
+                "n_voiced": int(abs_v.size),
+                "median_cents": float(np.median(c_vals)),
+                "centroid": float(np.median(cent_f)),
+                "rolloff": float(np.median(roll_f)),
+                "hm": float(np.median(hm_f)),
+                "vharm": vh_med,
+            }
+        )
+
+    # Optional confirmed-violin anchor timbre from existing violin_cents (>= 15 voiced frames)
+    anchor_idxs = np.flatnonzero(np.isfinite(vln_out))
+    anchor_n = int(anchor_idxs.size)
+    anchor_vec_3d: np.ndarray | None = None
+    if anchor_n >= min_anchor_frames:
+        anchor_mag = mag_vln if mag_vln is not None else mag_voc
+        a_cent, a_roll, a_hm = _frame_timbre_metrics(freqs, anchor_mag, anchor_idxs, sr=sr)
+        anchor_vec_3d = np.array(
+            [float(np.median(a_hm)), float(np.median(a_roll)), float(np.median(a_cent))],
+            dtype=np.float64,
+        )
+
+    # Stage 3: Standardized deterministic 2-means clustering + strict separation gate
+    hm_arr = np.asarray([f["hm"] for f in raw_feats], dtype=np.float64)
+    ro_arr = np.asarray([f["rolloff"] for f in raw_feats], dtype=np.float64)
+    ce_arr = np.asarray([f["centroid"] for f in raw_feats], dtype=np.float64)
+
+    cols = [hm_arr, ro_arr, ce_arr]
+    use_vharm = False
+    vh_arr: np.ndarray | None = None
+    if all(f["vharm"] is not None for f in raw_feats):
+        vh_cand = np.asarray([float(f["vharm"]) for f in raw_feats], dtype=np.float64)
+        if float(np.std(vh_cand)) > 0.5:
+            cols.append(vh_cand)
+            use_vharm = True
+            vh_arr = vh_cand
+
+    x_mat = np.column_stack(cols)
+    col_mean = np.mean(x_mat, axis=0)
+    col_std = np.std(x_mat, axis=0)
+    if not np.any(col_std > 1e-6):
+        return _unchanged(phrases_eval=len(raw_feats), anchor_n=anchor_n)
+
+    safe_std = np.where(col_std > 1e-6, col_std, 1.0)
+    z_mat = (x_mat - col_mean[None, :]) / safe_std[None, :]
+
+    labels, c0, c1 = _deterministic_2means(z_mat, hm_arr, ro_arr)
+    if not np.any(labels == 0) or not np.any(labels == 1):
+        return _unchanged(phrases_eval=len(raw_feats), anchor_n=anchor_n)
+
+    sep_z = float(np.linalg.norm(c1 - c0))
+    cand_hm_med = float(np.median(hm_arr[labels == 1]))
+    cand_ro_med = float(np.median(ro_arr[labels == 1]))
+    d_hm = cand_hm_med - float(np.median(hm_arr[labels == 0]))
+    d_ro = cand_ro_med - float(np.median(ro_arr[labels == 0]))
+    d_ce = float(np.median(ce_arr[labels == 1]) - np.median(ce_arr[labels == 0]))
+    d_vh = (
+        float(np.median(vh_arr[labels == 1]) - np.median(vh_arr[labels == 0]))
+        if (use_vharm and vh_arr is not None)
+        else None
+    )
+
+    # Guard against STFT sidelobe noise-floor ratios (-100 dB) or dark vocal register shifts:
+    # the violin cluster must carry genuine upper-partial energy and a brighter rolloff.
+    hm_gap_ok = (d_hm >= min_delta_hm_db) and (cand_hm_med > -45.0) and (d_ro > 0.0)
+    ro_gap_ok = (d_ro >= min_delta_rolloff_hz) and (cand_ro_med >= 1100.0)
+    vh_gap_ok = d_vh is not None and d_vh >= min_delta_vharm_db
+    physical_gap_ok = hm_gap_ok or ro_gap_ok or vh_gap_ok
+    anchor_ok = True
+    if anchor_vec_3d is not None:
+        z_anchor_3d = (anchor_vec_3d - col_mean[:3]) / safe_std[:3]
+        dist_cand = float(np.linalg.norm(c1[:3] - z_anchor_3d))
+        dist_voc = float(np.linalg.norm(c0[:3] - z_anchor_3d))
+        anchor_ok = dist_cand < dist_voc
+
+    # Cross-stem consistency guard: if real violin audio is present and the brighter
+    # cluster is actually *much more* vocal-isolated than the darker cluster (e.g., loud
+    # open-vowel singer's formant with d_vh < -2.5 dB), do not misclassify it as violin bleed.
+    vharm_consistent = (d_vh is None) or (d_vh >= -2.5)
+
+    gate_passed = (sep_z >= min_cluster_sep_z) and physical_gap_ok and anchor_ok and vharm_consistent
+
+    # Stage 4: Contour transfer with per-phrase non-duet collision guard
+    phrase_reports: list[PhraseTimbreFeature] = []
+    reattributed_spans: list[tuple[int, int]] = []
+
+    for idx, feat in enumerate(raw_feats):
+        is_cand = int(labels[idx]) == 1
+        cluster_name = "violin_candidate" if is_cand else "vocal"
+        moved = False
+        skip_reason: str | None = None
+
+        if is_cand:
+            if not gate_passed:
+                skip_reason = "gate_not_met"
+            else:
+                p_s, p_e = int(feat["i_start"]), int(feat["i_end"])
+                voc_sl = voc_out[p_s:p_e]
+                vln_sl = vln_out[p_s:p_e]
+                if _passes_non_duet_guard(voc_sl, vln_sl):
+                    # Copy vocal_cents into violin_cents where violin was unvoiced or bleed duplicate
+                    vln_empty = ~np.isfinite(vln_sl)
+                    dup_mask = np.isfinite(vln_sl) & np.isfinite(voc_sl) & (np.abs(vln_sl - voc_sl) <= 40.0)
+                    vln_out[p_s:p_e] = np.where(vln_empty | dup_mask, voc_sl, vln_sl)
+                    voc_out[p_s:p_e] = np.nan
+                    moved = True
+                    reattributed_spans.append((p_s, p_e))
+                else:
+                    skip_reason = "duet_collision"
+
+        phrase_reports.append(
+            PhraseTimbreFeature(
+                phrase_idx=int(feat["phrase_idx"]),
+                i_start=int(feat["i_start"]),
+                i_end=int(feat["i_end"]),
+                t_start=round(float(feat["t_start"]), 3),
+                t_end=round(float(feat["t_end"]), 3),
+                duration_sec=round(float(feat["duration_sec"]), 3),
+                n_voiced=int(feat["n_voiced"]),
+                median_cents=round(float(feat["median_cents"]), 2),
+                spectral_centroid_hz=round(float(feat["centroid"]), 1),
+                spectral_rolloff85_hz=round(float(feat["rolloff"]), 1),
+                high_mid_ratio_db=round(float(feat["hm"]), 2),
+                violin_harm_ratio_db=None if feat["vharm"] is None else round(float(feat["vharm"]), 2),
+                cluster=cluster_name,
+                reattributed=moved,
+                skip_reason=skip_reason,
+            )
+        )
+
+    # Also move ultra-short blips (< 150 ms) directly enclosed within 120 ms on BOTH sides by reattributed phrases
+    if reattributed_spans and short_blips:
+        max_enc_frames = max(1, int(round(max_bridge_ms / hop_ms)))
+        reattributed_spans.sort()
+        for b_s, b_e in short_blips:
+            has_left = any(0 <= (b_s - r_e) <= max_enc_frames for _, r_e in reattributed_spans)
+            has_right = any(0 <= (r_s - b_e) <= max_enc_frames for r_s, _ in reattributed_spans)
+            if has_left and has_right:
+                voc_sl = voc_out[b_s:b_e]
+                vln_sl = vln_out[b_s:b_e]
+                if _passes_non_duet_guard(voc_sl, vln_sl):
+                    vln_empty = ~np.isfinite(vln_sl)
+                    dup_mask = np.isfinite(vln_sl) & np.isfinite(voc_sl) & (np.abs(vln_sl - voc_sl) <= 40.0)
+                    vln_out[b_s:b_e] = np.where(vln_empty | dup_mask, voc_sl, vln_sl)
+                    voc_out[b_s:b_e] = np.nan
+
+    voc_pct_after = round(100.0 * float(np.mean(np.isfinite(voc_out))), 2) if n > 0 else 0.0
+    vln_pct_after = round(100.0 * float(np.mean(np.isfinite(vln_out))), 2) if n > 0 else 0.0
+
+    report = ReattributionReport(
+        applied=len(reattributed_spans) > 0,
+        phrases_evaluated=len(phrase_reports),
+        phrases_reattributed=len(reattributed_spans),
+        vocal_voiced_pct_before=voc_pct_before,
+        vocal_voiced_pct_after=voc_pct_after,
+        violin_voiced_pct_before=vln_pct_before,
+        violin_voiced_pct_after=vln_pct_after,
+        cluster_separation_z=round(sep_z, 3),
+        delta_high_mid_ratio_db=round(d_hm, 2),
+        delta_rolloff85_hz=round(d_ro, 1),
+        delta_centroid_hz=round(d_ce, 1),
+        delta_violin_harm_db=None if d_vh is None else round(d_vh, 2),
+        anchor_frames=anchor_n,
+        phrases=tuple(phrase_reports),
+    )
+
+    return VoiceAttributionResult(vocal_cents=voc_out, violin_cents=vln_out, report=report)

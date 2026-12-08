@@ -18,6 +18,7 @@ import pandas as pd
 import soundfile as sf
 from scipy.ndimage import gaussian_filter1d
 
+from app.voice_overrides import load_voice_overrides
 from core.gamaka import (
     GamakaSegmentationResult,
     MacroState,
@@ -37,6 +38,7 @@ from core.motif_search import search_motifs
 from core.pitch import hz_to_note_and_kattai
 from core.practice_eval import evaluate_practice_attempt
 from core.raga_analytics import compute_raga_profile
+from core.voice_attribution import reattribute_violin_bleed
 
 PRACTICE_STEM_ORDER: tuple[str, ...] = ("mix", "vocal", "violin", "drone")
 
@@ -508,20 +510,268 @@ def find_default_phrase_window(
     return round(start_s, 2), round(end_s, 2)
 
 
+# In-memory memoization of phrase-level violin-bleed re-attribution keyed by
+# (cache_dir, clip_id, parquet_mtime_ns); tonic-invariant since STFT features depend on audio + pitch.
+_VOICE_ATTRIBUTION_CACHE: dict[tuple[str, str, int], tuple[np.ndarray, np.ndarray, dict[str, Any]]] = {}
+_VOICE_ATTRIBUTION_CACHE_MAX = 32
+
 # In-memory memoization of clip-level gamaka segmentation keyed by
-# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz, raga_key) for < 60 ms warm API calls.
-_SEGMENTATION_CACHE: dict[tuple[str, str, int, float, str], tuple[GamakaSegmentationResult, GamakaSegmentationResult]] = {}
+# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz, raga_key, auto_reattribute, overrides_sig).
+_SEGMENTATION_CACHE: dict[tuple[Any, ...], tuple[GamakaSegmentationResult, GamakaSegmentationResult]] = {}
 _SEGMENTATION_CACHE_MAX = 48
 
 # Lazy-computed raga profile cache keyed by
-# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz, raga_key, voice)
-_RAGA_PROFILE_CACHE: dict[tuple[str, str, int, float, str, str], dict[str, Any]] = {}
+# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz, raga_key, voice, auto_reattribute, overrides_sig).
+_RAGA_PROFILE_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _RAGA_PROFILE_CACHE_MAX = 64
 
 # Lazy-computed dual-voice interplay cache keyed by
-# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz)
-_INTERPLAY_CACHE: dict[tuple[str, str, int, float], dict[str, Any]] = {}
+# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz, auto_reattribute, overrides_sig).
+_INTERPLAY_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _INTERPLAY_CACHE_MAX = 48
+
+
+def invalidate_clip_caches(cache_dir: Path, clip_id: str) -> None:
+    """Drop derived per-clip analysis caches after manual voice overrides mutate."""
+    resolved = str(cache_dir.resolve())
+    for cache_dict in (_SEGMENTATION_CACHE, _RAGA_PROFILE_CACHE, _INTERPLAY_CACHE):
+        stale = [k for k in cache_dict if len(k) >= 2 and k[0] == resolved and k[1] == clip_id]
+        for k in stale:
+            cache_dict.pop(k, None)
+
+
+def _read_mono_audio(path: Path | None) -> tuple[np.ndarray | None, int | None]:
+    if path is None or not path.is_file():
+        return None, None
+    try:
+        audio, sr = sf.read(str(path), dtype="float32", always_2d=False)
+    except Exception:
+        return None, None
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = np.mean(arr, axis=1, dtype=np.float32)
+    if arr.size == 0 or sr <= 0:
+        return None, None
+    return arr, int(sr)
+
+
+def _compute_overrides_signature(overrides: list[dict[str, Any]]) -> tuple[tuple[str, float, float, str], ...]:
+    return tuple(
+        (
+            str(r.get("id", "")),
+            float(r.get("t_start", 0.0)),
+            float(r.get("t_end", 0.0)),
+            str(r.get("target_voice", "")),
+        )
+        for r in overrides
+    )
+
+
+def _empty_reattribution_report(vocal_voiced: np.ndarray, violin_voiced: np.ndarray) -> dict[str, Any]:
+    voc_pct = round(100.0 * float(np.mean(vocal_voiced)), 2) if vocal_voiced.size else 0.0
+    vln_pct = round(100.0 * float(np.mean(violin_voiced)), 2) if violin_voiced.size else 0.0
+    return {
+        "applied": False,
+        "phrases_evaluated": 0,
+        "phrases_reattributed": 0,
+        "vocal_voiced_pct_before": voc_pct,
+        "vocal_voiced_pct_after": voc_pct,
+        "violin_voiced_pct_before": vln_pct,
+        "violin_voiced_pct_after": vln_pct,
+        "cluster_separation_z": None,
+        "delta_high_mid_ratio_db": None,
+        "delta_rolloff85_hz": None,
+        "delta_centroid_hz": None,
+        "delta_violin_harm_db": None,
+        "anchor_frames": 0,
+        "phrases": [],
+    }
+
+
+def _get_cached_voice_attribution(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    mtime_ns: int,
+    vocal_cents_base: np.ndarray,
+    violin_cents_base: np.ndarray,
+    hop_ms: float,
+    base_tonic_hz: float,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    cache_key = (str(cache_dir.resolve()), clip_id, int(mtime_ns))
+    cached = _VOICE_ATTRIBUTION_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    voc_path = resolve_stem_file(cache_dir, clip_id, "vocal")
+    voc_audio, voc_sr = _read_mono_audio(voc_path)
+    if voc_audio is None or voc_sr is None:
+        report = _empty_reattribution_report(np.isfinite(vocal_cents_base), np.isfinite(violin_cents_base))
+        res_tuple = (vocal_cents_base.copy(), violin_cents_base.copy(), report)
+    else:
+        vln_path = resolve_stem_file(cache_dir, clip_id, "violin")
+        vln_audio, vln_sr = _read_mono_audio(vln_path)
+        if vln_sr != voc_sr:
+            vln_audio = None
+        att = reattribute_violin_bleed(
+            vocal_cents_base,
+            violin_cents_base,
+            voc_audio,
+            vln_audio,
+            voc_sr,
+            base_tonic_hz,
+            hop_ms=hop_ms,
+        )
+        res_tuple = (att.vocal_cents, att.violin_cents, att.report.to_dict())
+
+    if len(_VOICE_ATTRIBUTION_CACHE) >= _VOICE_ATTRIBUTION_CACHE_MAX:
+        _VOICE_ATTRIBUTION_CACHE.pop(next(iter(_VOICE_ATTRIBUTION_CACHE)))
+    _VOICE_ATTRIBUTION_CACHE[cache_key] = res_tuple
+    return res_tuple
+
+
+def load_attributed_clip_contours(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    tonic_hz: float | None = None,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
+    need_kinematics: bool = False,
+) -> dict[str, Any]:
+    """Load clip pitch contours with non-destructive auto violin-bleed re-attribution and manual flips."""
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    parquet_path = run_dir / "pitch_curves.parquet"
+    mtime_ns = parquet_path.stat().st_mtime_ns if parquet_path.is_file() else 0
+    df = pd.read_parquet(parquet_path, engine="pyarrow")
+
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    n_frames = times.shape[0]
+    if n_frames >= 2:
+        diffs = np.diff(times)
+        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+        dt_s = float(np.median(pos_diffs)) if pos_diffs.size > 0 else 0.01
+    else:
+        dt_s = 0.01
+    hop_ms = dt_s * 1000.0
+
+    raw_voc = df["vocal_cents"].to_numpy(dtype=np.float64)
+    raw_vln = df["violin_cents"].to_numpy(dtype=np.float64)
+    raw_voc_v = df["vocal_voiced"].to_numpy(dtype=bool) & np.isfinite(raw_voc)
+    raw_vln_v = df["violin_voiced"].to_numpy(dtype=bool) & np.isfinite(raw_vln)
+    base_voc = np.where(raw_voc_v, raw_voc, np.nan)
+    base_vln = np.where(raw_vln_v, raw_vln, np.nan)
+
+    contours_modified = False
+    if auto_reattribute:
+        att_voc, att_vln, report = _get_cached_voice_attribution(
+            cache_dir,
+            clip_id,
+            mtime_ns=mtime_ns,
+            vocal_cents_base=base_voc,
+            violin_cents_base=base_vln,
+            hop_ms=hop_ms,
+            base_tonic_hz=base_tonic_hz,
+        )
+        work_voc = att_voc.copy()
+        work_vln = att_vln.copy()
+        contours_modified = bool(report.get("applied"))
+    else:
+        work_voc = base_voc.copy()
+        work_vln = base_vln.copy()
+        report = _empty_reattribution_report(raw_voc_v, raw_vln_v)
+
+    overrides = (
+        load_voice_overrides(voice_overrides_path, clip_id)
+        if voice_overrides_path is not None
+        else []
+    )
+    for ov in overrides:
+        t0 = float(ov["t_start"])
+        t1 = float(ov["t_end"])
+        target = str(ov["target_voice"]).strip().lower()
+        span_mask = (times >= t0) & (times <= t1)
+        if not np.any(span_mask):
+            continue
+        if target == "violin":
+            move_mask = span_mask & np.isfinite(work_voc)
+            if np.any(move_mask):
+                work_vln[move_mask] = work_voc[move_mask]
+                work_voc[move_mask] = np.nan
+                contours_modified = True
+        elif target == "vocal":
+            move_mask = span_mask & np.isfinite(work_vln)
+            if np.any(move_mask):
+                work_voc[move_mask] = work_vln[move_mask]
+                work_vln[move_mask] = np.nan
+                contours_modified = True
+
+    vocal_cents, eff_tonic_hz = _apply_tonic_shift(work_voc, base_tonic_hz, tonic_hz)
+    violin_cents, _ = _apply_tonic_shift(work_vln, base_tonic_hz, tonic_hz)
+    vocal_voiced = np.isfinite(vocal_cents)
+    violin_voiced = np.isfinite(violin_cents)
+
+    vocal_smooth: np.ndarray | None = None
+    violin_smooth: np.ndarray | None = None
+    vocal_vel: np.ndarray | None = None
+    violin_vel: np.ndarray | None = None
+    if need_kinematics:
+        if contours_modified:
+            voc_kin = compute_pitch_kinematics(times, vocal_cents, vocal_voiced)
+            vln_kin = compute_pitch_kinematics(times, violin_cents, violin_voiced)
+            vocal_smooth = voc_kin.cents_smooth
+            vocal_vel = voc_kin.velocity_cents_per_s
+            violin_smooth = vln_kin.cents_smooth
+            violin_vel = vln_kin.velocity_cents_per_s
+        else:
+            vocal_smooth_raw = (
+                df["vocal_cents_smooth"].to_numpy(dtype=np.float64)
+                if "vocal_cents_smooth" in df.columns
+                else raw_voc
+            )
+            violin_smooth_raw = (
+                df["violin_cents_smooth"].to_numpy(dtype=np.float64)
+                if "violin_cents_smooth" in df.columns
+                else raw_vln
+            )
+            vocal_smooth, _ = _apply_tonic_shift(vocal_smooth_raw, base_tonic_hz, eff_tonic_hz)
+            violin_smooth, _ = _apply_tonic_shift(violin_smooth_raw, base_tonic_hz, eff_tonic_hz)
+            vocal_vel = (
+                df["vocal_velocity_cps"].to_numpy(dtype=np.float64)
+                if "vocal_velocity_cps" in df.columns
+                else np.zeros(n_frames, dtype=np.float64)
+            )
+            violin_vel = (
+                df["violin_velocity_cps"].to_numpy(dtype=np.float64)
+                if "violin_velocity_cps" in df.columns
+                else np.zeros(n_frames, dtype=np.float64)
+            )
+
+    return {
+        "meta": meta,
+        "df": df,
+        "mtime_ns": mtime_ns,
+        "times": times,
+        "n_frames": n_frames,
+        "dt_s": dt_s,
+        "hop_ms": hop_ms,
+        "base_tonic_hz": base_tonic_hz,
+        "eff_tonic_hz": eff_tonic_hz,
+        "vocal_cents": vocal_cents,
+        "violin_cents": violin_cents,
+        "vocal_voiced": vocal_voiced,
+        "violin_voiced": violin_voiced,
+        "vocal_smooth": vocal_smooth,
+        "violin_smooth": violin_smooth,
+        "vocal_vel": vocal_vel,
+        "violin_vel": violin_vel,
+        "auto_reattribute": bool(auto_reattribute),
+        "voice_attribution": report,
+        "voice_overrides": overrides,
+        "overrides_sig": _compute_overrides_signature(overrides),
+    }
 
 
 def resolve_clip_raga(meta: dict[str, Any], clip_id: str, requested_raga: str | None = None) -> str:
@@ -550,12 +800,22 @@ def get_cached_clip_segmentation(
     violin_rms: np.ndarray,
     eff_tonic_hz: float,
     raga_key: str = "chromatic",
+    auto_reattribute: bool = True,
+    overrides_sig: tuple[Any, ...] = (),
 ) -> tuple[GamakaSegmentationResult, GamakaSegmentationResult]:
     """Compute or retrieve cached Vocal + Violin two-tier raga-aware gamaka segmentation."""
     parquet_path = cache_dir / clip_id / "pitch_curves.parquet"
     mtime_ns = parquet_path.stat().st_mtime_ns if parquet_path.is_file() else 0
     norm_raga = normalize_raga_key(raga_key)
-    cache_key = (str(cache_dir.resolve()), clip_id, mtime_ns, round(float(eff_tonic_hz), 4), norm_raga)
+    cache_key = (
+        str(cache_dir.resolve()),
+        clip_id,
+        mtime_ns,
+        round(float(eff_tonic_hz), 4),
+        norm_raga,
+        bool(auto_reattribute),
+        overrides_sig,
+    )
 
     cached = _SEGMENTATION_CACHE.get(cache_key)
     if cached is not None:
@@ -596,24 +856,28 @@ def compute_span_features_for_clip(
     end_s: float,
     tonic_hz: float | None = None,
     raga: str | None = None,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
 ) -> tuple[dict[str, float], float, str]:
     """Extract standardized 25-feature tabular vector for an annotated span on a cached clip."""
-    run_dir = cache_dir / clip_id
-    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
-    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
-
-    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
-    eff_raga = resolve_clip_raga(meta, clip_id, raga)
-    times = df["time_s"].to_numpy(dtype=np.float64)
-    n_frames = times.shape[0]
-    dt_s = float(np.median(np.diff(times))) if n_frames >= 2 else 0.01
+    clip = load_attributed_clip_contours(
+        cache_dir,
+        clip_id,
+        tonic_hz=tonic_hz,
+        auto_reattribute=auto_reattribute,
+        voice_overrides_path=voice_overrides_path,
+        need_kinematics=True,
+    )
+    eff_raga = resolve_clip_raga(clip["meta"], clip_id, raga)
+    times = clip["times"]
+    n_frames = clip["n_frames"]
+    dt_s = clip["dt_s"]
+    eff_tonic_hz = clip["eff_tonic_hz"]
 
     v_key = "violin" if voice.lower() == "violin" else "vocal"
-    raw_c = df[f"{v_key}_cents"].to_numpy(dtype=np.float64)
-    cents, eff_tonic_hz = _apply_tonic_shift(raw_c, base_tonic_hz, tonic_hz)
-    voiced = df[f"{v_key}_voiced"].to_numpy(dtype=bool) & np.isfinite(cents)
-    vel_col = f"{v_key}_velocity_cps"
-    dc_dt = df[vel_col].to_numpy(dtype=np.float64) if vel_col in df.columns else np.zeros(n_frames, dtype=np.float64)
+    cents = clip[f"{v_key}_cents"]
+    voiced = clip[f"{v_key}_voiced"]
+    dc_dt = clip[f"{v_key}_vel"]
     rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, v_key), n_frames, hop_s=dt_s)
 
     feats = extract_span_features(
@@ -636,6 +900,8 @@ def compute_raga_profile_payload(
     raga: str | None = None,
     voice: str = "vocal",
     tonic_hz: float | None = None,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute or retrieve a cached raga grammar & microtonal profile for a clip voice."""
     voice_norm = voice.strip().lower()
@@ -656,6 +922,12 @@ def compute_raga_profile_payload(
 
     base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
     eff_tonic_hz = float(tonic_hz) if (tonic_hz is not None and tonic_hz > 0.0) else base_tonic_hz
+    overrides = (
+        load_voice_overrides(voice_overrides_path, clip_id)
+        if voice_overrides_path is not None
+        else []
+    )
+    overrides_sig = _compute_overrides_signature(overrides)
 
     cache_key = (
         str(cache_dir.resolve()),
@@ -664,24 +936,22 @@ def compute_raga_profile_payload(
         round(eff_tonic_hz, 4),
         eff_raga,
         voice_norm,
+        bool(auto_reattribute),
+        overrides_sig,
     )
     cached = _RAGA_PROFILE_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
-    df = pd.read_parquet(parquet_path, engine="pyarrow")
-    times = df["time_s"].to_numpy(dtype=np.float64)
-    if times.size >= 2:
-        diffs = np.diff(times)
-        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
-        hop_ms = float(np.median(pos_diffs) * 1000.0) if pos_diffs.size > 0 else 10.0
-    else:
-        hop_ms = 10.0
-
-    raw_cents = df[f"{voice_norm}_cents"].to_numpy(dtype=np.float64)
-    shifted_cents, _ = _apply_tonic_shift(raw_cents, base_tonic_hz, eff_tonic_hz)
-    voiced = df[f"{voice_norm}_voiced"].to_numpy(dtype=bool) & np.isfinite(shifted_cents)
-    masked_cents = np.where(voiced, shifted_cents, np.nan)
+    clip = load_attributed_clip_contours(
+        cache_dir,
+        clip_id,
+        tonic_hz=eff_tonic_hz,
+        auto_reattribute=auto_reattribute,
+        voice_overrides_path=voice_overrides_path,
+        need_kinematics=False,
+    )
+    masked_cents = clip[f"{voice_norm}_cents"]
 
     rail_map = get_raga_rail_map(eff_raga)
     profile = compute_raga_profile(
@@ -689,7 +959,7 @@ def compute_raga_profile_payload(
         rail_map,
         raga=eff_raga,
         voice=voice_norm,
-        hop_ms=hop_ms,
+        hop_ms=clip["hop_ms"],
     )
     payload = {
         "clip_id": clip_id,
@@ -708,6 +978,8 @@ def compute_interplay_payload(
     clip_id: str,
     *,
     tonic_hz: float | None = None,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute or retrieve cached dual-voice interplay & shadowing analytics for a clip."""
     run_dir = cache_dir / clip_id
@@ -717,37 +989,34 @@ def compute_interplay_payload(
 
     base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
     eff_tonic_hz = float(tonic_hz) if (tonic_hz is not None and tonic_hz > 0.0) else base_tonic_hz
+    overrides = (
+        load_voice_overrides(voice_overrides_path, clip_id)
+        if voice_overrides_path is not None
+        else []
+    )
+    overrides_sig = _compute_overrides_signature(overrides)
 
     cache_key = (
         str(cache_dir.resolve()),
         clip_id,
         mtime_ns,
         round(eff_tonic_hz, 4),
+        bool(auto_reattribute),
+        overrides_sig,
     )
     cached = _INTERPLAY_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
-    df = pd.read_parquet(parquet_path, engine="pyarrow")
-    times = df["time_s"].to_numpy(dtype=np.float64)
-    if times.size >= 2:
-        diffs = np.diff(times)
-        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
-        hop_ms = float(np.median(pos_diffs) * 1000.0) if pos_diffs.size > 0 else 10.0
-    else:
-        hop_ms = 10.0
-
-    voc_raw = df["vocal_cents"].to_numpy(dtype=np.float64)
-    vln_raw = df["violin_cents"].to_numpy(dtype=np.float64)
-    voc_shifted, _ = _apply_tonic_shift(voc_raw, base_tonic_hz, eff_tonic_hz)
-    vln_shifted, _ = _apply_tonic_shift(vln_raw, base_tonic_hz, eff_tonic_hz)
-
-    voc_voiced = df["vocal_voiced"].to_numpy(dtype=bool) & np.isfinite(voc_shifted)
-    vln_voiced = df["violin_voiced"].to_numpy(dtype=bool) & np.isfinite(vln_shifted)
-    voc_masked = np.where(voc_voiced, voc_shifted, np.nan)
-    vln_masked = np.where(vln_voiced, vln_shifted, np.nan)
-
-    result = compute_interplay(voc_masked, vln_masked, hop_ms=hop_ms)
+    clip = load_attributed_clip_contours(
+        cache_dir,
+        clip_id,
+        tonic_hz=eff_tonic_hz,
+        auto_reattribute=auto_reattribute,
+        voice_overrides_path=voice_overrides_path,
+        need_kinematics=False,
+    )
+    result = compute_interplay(clip["vocal_cents"], clip["violin_cents"], hop_ms=clip["hop_ms"])
     payload = {
         "clip_id": clip_id,
         "tonic_hz": round(eff_tonic_hz, 3),
@@ -772,6 +1041,8 @@ def compute_motif_search_payload(
     max_mae_cents: float = 160.0,
     octave_invariant: bool = True,
     tonic_hz: float | None = None,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run Subsequence DTW motif search across cached vocal/violin contours."""
     valid_voices = {"vocal", "violin"}
@@ -798,31 +1069,19 @@ def compute_motif_search_payload(
     if not math.isfinite(max_mae_cents) or max_mae_cents <= 0.0:
         raise ValueError(f"max_mae_cents must be > 0, got {max_mae_cents}.")
 
-    run_dir = cache_dir / clip_id
-    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
-    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
-
-    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
-    eff_tonic_hz = float(tonic_hz) if (tonic_hz is not None and tonic_hz > 0.0) else base_tonic_hz
-
-    times = df["time_s"].to_numpy(dtype=np.float64)
-    if times.size >= 2:
-        diffs = np.diff(times)
-        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
-        hop_ms = float(np.median(pos_diffs) * 1000.0) if pos_diffs.size > 0 else 10.0
-    else:
-        hop_ms = 10.0
-
-    def _masked_track(v_key: str) -> np.ndarray:
-        raw_c = df[f"{v_key}_cents"].to_numpy(dtype=np.float64)
-        shifted, _ = _apply_tonic_shift(raw_c, base_tonic_hz, eff_tonic_hz)
-        voiced = df[f"{v_key}_voiced"].to_numpy(dtype=bool) & np.isfinite(shifted)
-        return np.where(voiced, shifted, np.nan)
-
-    tracks: dict[str, np.ndarray] = {}
-    for v_key in set([q_voice, *norm_targets]):
-        tracks[v_key] = _masked_track(v_key)
-
+    clip = load_attributed_clip_contours(
+        cache_dir,
+        clip_id,
+        tonic_hz=tonic_hz,
+        auto_reattribute=auto_reattribute,
+        voice_overrides_path=voice_overrides_path,
+        need_kinematics=False,
+    )
+    eff_tonic_hz = clip["eff_tonic_hz"]
+    tracks = {
+        "vocal": clip["vocal_cents"],
+        "violin": clip["violin_cents"],
+    }
     target_map = {v_key: tracks[v_key] for v_key in norm_targets}
     res = search_motifs(
         tracks[q_voice],
@@ -830,7 +1089,7 @@ def compute_motif_search_payload(
         query_t_start=float(t_start),
         query_t_end=float(t_end),
         query_voice=q_voice,
-        hop_ms=hop_ms,
+        hop_ms=clip["hop_ms"],
         top_k=int(top_k),
         max_mae_cents=float(max_mae_cents),
         octave_invariant=bool(octave_invariant),
@@ -853,6 +1112,8 @@ def compute_practice_eval_payload(
     user_hop_ms: float = 20.0,
     octave_invariant: bool = True,
     tonic_hz: float | None = None,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate a live practice pitch attempt against a cached clip reference phrase."""
     v_key = voice.strip().lower()
@@ -865,25 +1126,16 @@ def compute_practice_eval_payload(
     if not user_cents:
         raise ValueError("user_cents must not be empty.")
 
-    run_dir = cache_dir / clip_id
-    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
-    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
-
-    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
-    eff_tonic_hz = float(tonic_hz) if (tonic_hz is not None and tonic_hz > 0.0) else base_tonic_hz
-
-    times = df["time_s"].to_numpy(dtype=np.float64)
-    if times.size >= 2:
-        diffs = np.diff(times)
-        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
-        ref_hop_ms = float(np.median(pos_diffs) * 1000.0) if pos_diffs.size > 0 else 10.0
-    else:
-        ref_hop_ms = 10.0
-
-    raw_c = df[f"{v_key}_cents"].to_numpy(dtype=np.float64)
-    shifted_c, _ = _apply_tonic_shift(raw_c, base_tonic_hz, eff_tonic_hz)
-    voiced = df[f"{v_key}_voiced"].to_numpy(dtype=bool) & np.isfinite(shifted_c)
-    masked_c = np.where(voiced, shifted_c, np.nan)
+    clip = load_attributed_clip_contours(
+        cache_dir,
+        clip_id,
+        tonic_hz=tonic_hz,
+        auto_reattribute=auto_reattribute,
+        voice_overrides_path=voice_overrides_path,
+        need_kinematics=False,
+    )
+    ref_hop_ms = clip["hop_ms"]
+    masked_c = clip[f"{v_key}_cents"]
 
     hop_s = ref_hop_ms / 1000.0
     s_idx = max(0, int(round(t_start / hop_s)))
@@ -921,55 +1173,41 @@ def build_clip_analysis_payload(
     tonic_hz: float | None = None,
     raga: str | None = None,
     max_points: int | None = None,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build full clip analysis payload for the Swara-Canvas & Intonation Fingerprint."""
-    run_dir = cache_dir / clip_id
-    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
-    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
-
-    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
-    times = df["time_s"].to_numpy(dtype=np.float64)
-    n_frames = times.shape[0]
-    dt_s = float(np.median(np.diff(times))) if n_frames >= 2 else 0.01
-
-    vocal_cents_raw = df["vocal_cents"].to_numpy(dtype=np.float64)
-    violin_cents_raw = df["violin_cents"].to_numpy(dtype=np.float64)
-    vocal_smooth_raw = (
-        df["vocal_cents_smooth"].to_numpy(dtype=np.float64)
-        if "vocal_cents_smooth" in df.columns
-        else vocal_cents_raw
+    clip = load_attributed_clip_contours(
+        cache_dir,
+        clip_id,
+        tonic_hz=tonic_hz,
+        auto_reattribute=auto_reattribute,
+        voice_overrides_path=voice_overrides_path,
+        need_kinematics=True,
     )
-    violin_smooth_raw = (
-        df["violin_cents_smooth"].to_numpy(dtype=np.float64)
-        if "violin_cents_smooth" in df.columns
-        else violin_cents_raw
-    )
+    meta = clip["meta"]
+    df = clip["df"]
+    base_tonic_hz = clip["base_tonic_hz"]
+    eff_tonic_hz = clip["eff_tonic_hz"]
+    times = clip["times"]
+    n_frames = clip["n_frames"]
+    dt_s = clip["dt_s"]
 
-    vocal_cents, eff_tonic_hz = _apply_tonic_shift(vocal_cents_raw, base_tonic_hz, tonic_hz)
-    violin_cents, _ = _apply_tonic_shift(violin_cents_raw, base_tonic_hz, tonic_hz)
-    vocal_smooth, _ = _apply_tonic_shift(vocal_smooth_raw, base_tonic_hz, tonic_hz)
-    violin_smooth, _ = _apply_tonic_shift(violin_smooth_raw, base_tonic_hz, tonic_hz)
-
-    vocal_vel = (
-        df["vocal_velocity_cps"].to_numpy(dtype=np.float64)
-        if "vocal_velocity_cps" in df.columns
-        else np.zeros(n_frames, dtype=np.float64)
-    )
-    violin_vel = (
-        df["violin_velocity_cps"].to_numpy(dtype=np.float64)
-        if "violin_velocity_cps" in df.columns
-        else np.zeros(n_frames, dtype=np.float64)
-    )
-
-    vocal_voiced = df["vocal_voiced"].to_numpy(dtype=bool) & np.isfinite(vocal_cents)
-    violin_voiced = df["violin_voiced"].to_numpy(dtype=bool) & np.isfinite(violin_cents)
+    vocal_cents = clip["vocal_cents"]
+    violin_cents = clip["violin_cents"]
+    vocal_smooth = clip["vocal_smooth"]
+    violin_smooth = clip["violin_smooth"]
+    vocal_vel = clip["vocal_vel"]
+    violin_vel = clip["violin_vel"]
+    vocal_voiced = clip["vocal_voiced"]
+    violin_voiced = clip["violin_voiced"]
 
     vocal_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "vocal"), n_frames, hop_s=dt_s)
     violin_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "violin"), n_frames, hop_s=dt_s)
     vocal_conf = compute_voicing_confidence(vocal_voiced, vocal_rms)
     violin_conf = compute_voicing_confidence(violin_voiced, violin_rms)
 
-    # Two-tier raga-aware Viterbi + fine-grained gamaka segmentation (cached by clip_id + tonic_hz + raga)
+    # Two-tier raga-aware Viterbi + fine-grained gamaka segmentation
     eff_raga = resolve_clip_raga(meta, clip_id, raga)
     vocal_seg, violin_seg = get_cached_clip_segmentation(
         cache_dir,
@@ -985,6 +1223,8 @@ def build_clip_analysis_payload(
         violin_rms=violin_rms,
         eff_tonic_hz=eff_tonic_hz,
         raga_key=eff_raga,
+        auto_reattribute=auto_reattribute,
+        overrides_sig=clip["overrides_sig"],
     )
     merged_events = sorted(
         [ev.to_dict() for ev in vocal_seg.events] + [ev.to_dict() for ev in violin_seg.events],
@@ -1025,6 +1265,9 @@ def build_clip_analysis_payload(
         "duration_s": float((meta.get("source") or {}).get("duration_s") or (times[-1] if n_frames else 0.0)),
         "dt_s": round(dt_s * stride, 5),
         "frames": int(times[sl].shape[0]),
+        "auto_reattribute": bool(auto_reattribute),
+        "voice_attribution": clip["voice_attribution"],
+        "voice_overrides": clip["voice_overrides"],
         "tonic": {
             "detected_hz": round(base_tonic_hz, 3),
             "effective_hz": round(eff_tonic_hz, 3),
@@ -1143,38 +1386,38 @@ def compute_phrase_metrics_payload(
     *,
     tonic_hz: float | None = None,
     raga: str | None = None,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute exact Gamaka Microscope & Shadowing diagnostics on ``[start_s, end_s]``."""
     if end_s <= start_s:
         raise ValueError(f"end_s ({end_s}) must be strictly greater than start_s ({start_s}).")
 
-    run_dir = cache_dir / clip_id
-    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
-    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
-
-    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    clip = load_attributed_clip_contours(
+        cache_dir,
+        clip_id,
+        tonic_hz=tonic_hz,
+        auto_reattribute=auto_reattribute,
+        voice_overrides_path=voice_overrides_path,
+        need_kinematics=True,
+    )
+    meta = clip["meta"]
+    df = clip["df"]
+    eff_tonic_hz = clip["eff_tonic_hz"]
     eff_raga = resolve_clip_raga(meta, clip_id, raga)
-    times = df["time_s"].to_numpy(dtype=np.float64)
-    n_frames = times.shape[0]
-    dt_s = float(np.median(np.diff(times))) if n_frames >= 2 else 0.01
+    times = clip["times"]
+    n_frames = clip["n_frames"]
+    dt_s = clip["dt_s"]
     mask = (times >= float(start_s)) & (times <= float(end_s))
     if not np.any(mask):
         raise ValueError(f"No pitch frames inside [{start_s:.2f}s, {end_s:.2f}s].")
 
-    full_vocal_c, eff_tonic_hz = _apply_tonic_shift(df["vocal_cents"].to_numpy(dtype=np.float64), base_tonic_hz, tonic_hz)
-    full_violin_c, _ = _apply_tonic_shift(df["violin_cents"].to_numpy(dtype=np.float64), base_tonic_hz, tonic_hz)
-    full_vocal_v = df["vocal_voiced"].to_numpy(dtype=bool) & np.isfinite(full_vocal_c)
-    full_violin_v = df["violin_voiced"].to_numpy(dtype=bool) & np.isfinite(full_violin_c)
-    full_vocal_vel = (
-        df["vocal_velocity_cps"].to_numpy(dtype=np.float64)
-        if "vocal_velocity_cps" in df.columns
-        else np.zeros(n_frames, dtype=np.float64)
-    )
-    full_violin_vel = (
-        df["violin_velocity_cps"].to_numpy(dtype=np.float64)
-        if "violin_velocity_cps" in df.columns
-        else np.zeros(n_frames, dtype=np.float64)
-    )
+    full_vocal_c = clip["vocal_cents"]
+    full_violin_c = clip["violin_cents"]
+    full_vocal_v = clip["vocal_voiced"]
+    full_violin_v = clip["violin_voiced"]
+    full_vocal_vel = clip["vocal_vel"]
+    full_violin_vel = clip["violin_vel"]
     vocal_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "vocal"), n_frames, hop_s=dt_s)
     violin_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "violin"), n_frames, hop_s=dt_s)
 
@@ -1192,6 +1435,8 @@ def compute_phrase_metrics_payload(
         violin_rms=violin_rms,
         eff_tonic_hz=eff_tonic_hz,
         raga_key=eff_raga,
+        auto_reattribute=auto_reattribute,
+        overrides_sig=clip["overrides_sig"],
     )
 
     phrase_gamaka_summary = {

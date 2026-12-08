@@ -423,6 +423,7 @@ class SwaraScopeWorkbench {
     this.detectedTonicHz = 138.77;
     this.effectiveTonicHz = 138.77;
     this.activeRaga = "shanmukhapriya";
+    this.autoReattribute = true;
     this.activeLoop = null; // { start, end }
     this.treatiseLens = "unified"; // "unified" | "ratnakara" | "dasavidha" | "ssp"
     this.currentPhraseEvents = [];
@@ -497,6 +498,10 @@ class SwaraScopeWorkbench {
       statusOverlay: document.getElementById("statusOverlay"),
       vocalCovLabel: document.getElementById("vocalCovLabel"),
       violinCovLabel: document.getElementById("violinCovLabel"),
+      autoReattributeBtn: document.getElementById("autoReattributeBtn"),
+      bleedFixCountBadge: document.getElementById("bleedFixCountBadge"),
+      flipVoiceBtn: document.getElementById("flipVoiceBtn"),
+      resetFlipsBtn: document.getElementById("resetFlipsBtn"),
       kdeModeBadge: document.getElementById("kdeModeBadge"),
       playPauseBtn: document.getElementById("playPauseBtn"),
       playPauseIcon: document.getElementById("playPauseIcon"),
@@ -789,6 +794,22 @@ class SwaraScopeWorkbench {
     }
     if (this.el.findSimilarBtn) {
       this.el.findSimilarBtn.addEventListener("click", () => this.runMotifSearch());
+    }
+    if (this.el.autoReattributeBtn) {
+      this.el.autoReattributeBtn.addEventListener("click", () => {
+        this.autoReattribute = !this.autoReattribute;
+        this.el.autoReattributeBtn.classList.toggle("active", this.autoReattribute);
+        this.el.autoReattributeBtn.setAttribute("aria-pressed", String(this.autoReattribute));
+        if (this.activeClipId) {
+          this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
+        }
+      });
+    }
+    if (this.el.flipVoiceBtn) {
+      this.el.flipVoiceBtn.addEventListener("click", () => this.flipActiveSelectionVoice());
+    }
+    if (this.el.resetFlipsBtn) {
+      this.el.resetFlipsBtn.addEventListener("click", () => this.resetManualVoiceFlips());
     }
     if (this.el.motifOctInvBtn) {
       this.el.motifOctInvBtn.addEventListener("click", () => {
@@ -1245,6 +1266,7 @@ class SwaraScopeWorkbench {
           predicted_primitive: predicted,
           true_label: trueLabel,
           status,
+          auto_reattribute: this.autoReattribute,
         }),
       });
       const data = await res.json();
@@ -1303,11 +1325,13 @@ class SwaraScopeWorkbench {
       const params = new URLSearchParams();
       if (tonicOverrideHz) params.set("tonic_hz", tonicOverrideHz.toFixed(4));
       if (ragaOverride) params.set("raga", ragaOverride);
+      params.set("auto_reattribute", String(this.autoReattribute));
       const qs = params.toString() ? `?${params.toString()}` : "";
       const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}/analysis${qs}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const analysis = await res.json();
       this.analysisData = analysis;
+      this._syncVoiceAttributionUi(analysis);
 
       this.detectedTonicHz = analysis.tonic.detected_hz;
       this.effectiveTonicHz = analysis.tonic.effective_hz;
@@ -1432,6 +1456,7 @@ class SwaraScopeWorkbench {
             end_s: endS,
             tonic_hz: this.effectiveTonicHz,
             raga: this.activeRaga || "chromatic",
+            auto_reattribute: this.autoReattribute,
           }),
         }
       );
@@ -1688,6 +1713,7 @@ class SwaraScopeWorkbench {
     const params = new URLSearchParams({
       raga: ragaParam,
       voice: this.ragaVoice,
+      auto_reattribute: String(this.autoReattribute),
     });
     if (this.effectiveTonicHz > 0) {
       params.set("tonic_hz", this.effectiveTonicHz.toFixed(4));
@@ -2021,7 +2047,9 @@ class SwaraScopeWorkbench {
   async refreshInterplay() {
     if (!this.activeClipId) return;
     const seq = ++this._interplayFetchSeq;
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({
+      auto_reattribute: String(this.autoReattribute),
+    });
     if (this.effectiveTonicHz > 0) {
       params.set("tonic_hz", this.effectiveTonicHz.toFixed(4));
     }
@@ -2176,11 +2204,114 @@ class SwaraScopeWorkbench {
     return null;
   }
 
-  _updateFindSimilarAvailability() {
-    if (!this.el.findSimilarBtn) return;
+  _syncVoiceAttributionUi(analysis) {
+    const va = (analysis && analysis.voice_attribution) || null;
+    const overrides = (analysis && analysis.voice_overrides) || [];
+
+    if (this.el.autoReattributeBtn) {
+      this.el.autoReattributeBtn.classList.toggle("active", this.autoReattribute);
+      this.el.autoReattributeBtn.setAttribute("aria-pressed", String(this.autoReattribute));
+      if (!this.autoReattribute) {
+        this.el.autoReattributeBtn.title = "Auto-Fix Violin Bleed: off (showing raw separator stems)";
+      } else if (va && va.applied && va.phrases_reattributed > 0) {
+        const n = va.phrases_reattributed;
+        this.el.autoReattributeBtn.title =
+          `Auto-Fix Violin Bleed: ${n} phrase${n === 1 ? "" : "s"} re-attributed ` +
+          `(Vocal ${va.vocal_voiced_pct_before}% → ${va.vocal_voiced_pct_after}%, ` +
+          `Violin ${va.violin_voiced_pct_before}% → ${va.violin_voiced_pct_after}%)`;
+      } else {
+        this.el.autoReattributeBtn.title = "Auto-Fix Violin Bleed: active (0 phrases re-attributed)";
+      }
+    }
+
+    if (this.el.bleedFixCountBadge) {
+      const nMoved = this.autoReattribute && va && va.applied ? (va.phrases_reattributed || 0) : 0;
+      this.el.bleedFixCountBadge.textContent = String(nMoved);
+      this.el.bleedFixCountBadge.classList.toggle("hidden", nMoved <= 0);
+    }
+
+    if (this.el.resetFlipsBtn) {
+      const nOv = overrides.length;
+      this.el.resetFlipsBtn.classList.toggle("hidden", nOv === 0);
+      this.el.resetFlipsBtn.textContent = nOv > 0 ? `Reset Flips (${nOv})` : "Reset Flips";
+    }
+  }
+
+  _inferTargetFlipVoice(startS, endS) {
+    if (!this.analysisData || !Array.isArray(this.analysisData.time_s)) {
+      return "violin";
+    }
+    const times = this.analysisData.time_s;
+    const vocV = (this.analysisData.vocal && this.analysisData.vocal.voiced) || [];
+    const vlnV = (this.analysisData.violin && this.analysisData.violin.voiced) || [];
+    let vocCount = 0;
+    let vlnCount = 0;
+    for (let i = 0; i < times.length; i++) {
+      const t = times[i];
+      if (t >= startS && t <= endS) {
+        if (vocV[i]) vocCount++;
+        if (vlnV[i]) vlnCount++;
+      }
+    }
+    return vocCount >= vlnCount ? "violin" : "vocal";
+  }
+
+  async flipActiveSelectionVoice() {
+    if (!this.activeClipId) return;
     const win = this._getActiveSearchWindow();
-    const ok = Boolean(this.activeClipId && win && (win.end - win.start) >= 0.35);
-    this.el.findSimilarBtn.disabled = !ok;
+    if (!win || win.end <= win.start) return;
+
+    const targetVoice = this._inferTargetFlipVoice(win.start, win.end);
+    if (this.el.flipVoiceBtn) {
+      this.el.flipVoiceBtn.disabled = true;
+    }
+    try {
+      const res = await fetch(`/api/clips/${encodeURIComponent(this.activeClipId)}/voice_override`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          t_start: win.start,
+          t_end: win.end,
+          target_voice: targetVoice,
+          auto_reattribute: this.autoReattribute,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${res.status}`);
+      }
+      await this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
+    } catch (err) {
+      this._flashAnnotationFeedback(`Voice flip error: ${err.message || err}`, true);
+    } finally {
+      this._updateFindSimilarAvailability();
+    }
+  }
+
+  async resetManualVoiceFlips() {
+    if (!this.activeClipId) return;
+    try {
+      const res = await fetch(
+        `/api/clips/${encodeURIComponent(this.activeClipId)}/voice_override?auto_reattribute=${this.autoReattribute}`,
+        { method: "DELETE" }
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
+    } catch (err) {
+      this._flashAnnotationFeedback(`Reset flips error: ${err.message || err}`, true);
+    }
+  }
+
+  _updateFindSimilarAvailability() {
+    const win = this._getActiveSearchWindow();
+    if (this.el.findSimilarBtn) {
+      const ok = Boolean(this.activeClipId && win && (win.end - win.start) >= 0.35);
+      this.el.findSimilarBtn.disabled = !ok;
+    }
+    if (this.el.flipVoiceBtn) {
+      const canFlip = Boolean(this.activeClipId && win && (win.end - win.start) > 0.02);
+      this.el.flipVoiceBtn.disabled = !canFlip;
+    }
   }
 
   _clearMotifMatches() {
@@ -2228,6 +2359,7 @@ class SwaraScopeWorkbench {
         max_mae_cents: 160.0,
         octave_invariant: this.motifOctaveInvariant,
         tonic_hz: this.effectiveTonicHz,
+        auto_reattribute: this.autoReattribute,
       };
       const res = await fetch(`/api/clips/${encodeURIComponent(this.activeClipId)}/motif_search`, {
         method: "POST",
@@ -2791,6 +2923,7 @@ class SwaraScopeWorkbench {
           user_hop_ms: capture.hopMs || 20.0,
           octave_invariant: true,
           tonic_hz: this.effectiveTonicHz,
+          auto_reattribute: this.autoReattribute,
         }),
       });
       const data = await res.json();

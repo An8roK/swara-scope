@@ -93,6 +93,7 @@ def fixture_cache_and_client(tmp_path_factory: pytest.TempPathFactory) -> tuple[
         cache_dir=cache_root,
         model_dir=cache_root / "models",
         annotations_path=cache_root / "annotations.jsonl",
+        voice_overrides_path=cache_root / "voice_overrides.jsonl",
     )
     client = TestClient(app)
     return cache_root, run_key, client
@@ -105,7 +106,9 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.5.1" in res.text
+    assert "v0.5.2" in res.text
+    assert "autoReattributeBtn" in res.text
+    assert "flipVoiceBtn" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
     assert "interplayCanvas" in res.text
@@ -630,6 +633,90 @@ def test_analyze_validation_and_missing_job(fixture_cache_and_client: tuple[Path
     assert bad_req.status_code == 422
 
     assert client.get("/api/jobs/nonexistent123").status_code == 404
+
+
+def test_voice_override_and_auto_reattribute_endpoints(
+    fixture_cache_and_client: tuple[Path, str, TestClient],
+) -> None:
+    cache_root, clip_id, client = fixture_cache_and_client
+
+    # Baseline analysis with auto_reattribute=true and false
+    res_on = client.get(f"/api/clips/{clip_id}/analysis", params={"auto_reattribute": "true"})
+    assert res_on.status_code == 200
+    an_on = res_on.json()
+    json.dumps(an_on, allow_nan=False)
+    assert an_on["auto_reattribute"] is True
+    assert "voice_attribution" in an_on
+    assert an_on["voice_overrides"] == []
+    base_voc_pct = an_on["vocal"]["voiced_pct"]
+
+    res_off = client.get(f"/api/clips/{clip_id}/analysis", params={"auto_reattribute": "false"})
+    assert res_off.status_code == 200
+    an_off = res_off.json()
+    json.dumps(an_off, allow_nan=False)
+    assert an_off["auto_reattribute"] is False
+    assert an_off["voice_attribution"]["applied"] is False
+
+    # POST manual voice override: flip vocal [0.2, 1.2] -> violin
+    ov_res = client.post(
+        f"/api/clips/{clip_id}/voice_override",
+        json={"t_start": 0.2, "t_end": 1.2, "target_voice": "violin"},
+    )
+    assert ov_res.status_code == 200
+    ov_data = ov_res.json()
+    json.dumps(ov_data, allow_nan=False)
+    assert ov_data["clip_id"] == clip_id
+    assert ov_data["override"]["target_voice"] == "violin"
+    assert len(ov_data["overrides"]) == 1
+    assert ov_data["vocal_voiced_pct"] < base_voc_pct
+    assert (cache_root / "voice_overrides.jsonl").is_file()
+
+    # Subsequent /analysis, /raga_profile, and /interplay reflect the override immediately
+    an_after = client.get(f"/api/clips/{clip_id}/analysis").json()
+    assert an_after["vocal"]["voiced_pct"] == pytest.approx(ov_data["vocal_voiced_pct"], abs=0.05)
+    assert len(an_after["voice_overrides"]) == 1
+
+    raga_after = client.get(
+        f"/api/clips/{clip_id}/raga_profile",
+        params={"raga": "shanmukhapriya", "voice": "vocal"},
+    )
+    assert raga_after.status_code == 200
+    json.dumps(raga_after.json(), allow_nan=False)
+
+    ip_after = client.get(f"/api/clips/{clip_id}/interplay")
+    assert ip_after.status_code == 200
+    json.dumps(ip_after.json(), allow_nan=False)
+
+    # Invalid range or voice -> 400
+    bad_range = client.post(
+        f"/api/clips/{clip_id}/voice_override",
+        json={"t_start": 2.0, "t_end": 1.0, "target_voice": "violin"},
+    )
+    assert bad_range.status_code == 400
+
+    bad_voice = client.post(
+        f"/api/clips/{clip_id}/voice_override",
+        json={"t_start": 0.5, "t_end": 1.0, "target_voice": "mridangam"},
+    )
+    assert bad_voice.status_code == 400
+
+    # Unknown clip -> 404
+    missing_post = client.post(
+        "/api/clips/unknown_clip_9999/voice_override",
+        json={"t_start": 0.5, "t_end": 1.0, "target_voice": "violin"},
+    )
+    assert missing_post.status_code == 404
+
+    missing_del = client.delete("/api/clips/unknown_clip_9999/voice_override")
+    assert missing_del.status_code == 404
+
+    # DELETE clears overrides and restores baseline vocal_voiced_pct
+    del_res = client.delete(f"/api/clips/{clip_id}/voice_override")
+    assert del_res.status_code == 200
+    del_data = del_res.json()
+    assert del_data["cleared"] == 1
+    assert del_data["overrides"] == []
+    assert del_data["vocal_voiced_pct"] == pytest.approx(base_voc_pct, abs=0.05)
 
 
 def test_real_cached_slices_if_present() -> None:

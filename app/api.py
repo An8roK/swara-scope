@@ -30,13 +30,19 @@ from app.analysis import (
     compute_practice_eval_payload,
     compute_raga_profile_payload,
     compute_span_features_for_clip,
+    invalidate_clip_caches,
     list_cached_clips,
+    load_attributed_clip_contours,
     resolve_stem_file,
 )
 from app.annotations import (
     append_annotation,
     load_latest_annotations,
     summarize_annotations,
+)
+from app.voice_overrides import (
+    append_voice_override,
+    clear_voice_overrides,
 )
 from core import __version__ as CORE_VERSION
 from core.cache import CacheStore, compute_file_sha256, compute_run_key
@@ -69,6 +75,7 @@ class PhraseMetricsRequest(BaseModel):
     end_s: float = Field(..., gt=0.0, description="Loop end time in seconds")
     tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
     raga: str | None = Field(default=None, description="Optional raga key for raga-rail gamaka segmentation")
+    auto_reattribute: bool = Field(default=True, description="Apply automatic violin-bleed phrase re-attribution")
 
 
 class MotifSearchRequest(BaseModel):
@@ -83,6 +90,7 @@ class MotifSearchRequest(BaseModel):
     max_mae_cents: float = Field(default=160.0, description="DTW MAE upper bound in cents")
     octave_invariant: bool = Field(default=True, description="Search octave offsets (-1, 0, +1)")
     tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
+    auto_reattribute: bool = Field(default=True, description="Apply automatic violin-bleed phrase re-attribution")
 
 
 class PracticeEvalRequest(BaseModel):
@@ -93,6 +101,14 @@ class PracticeEvalRequest(BaseModel):
     user_hop_ms: float = Field(default=20.0, description="User contour hop interval in ms (5..100)")
     octave_invariant: bool = Field(default=True, description="Evaluate octave offsets (-1, 0, +1)")
     tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
+    auto_reattribute: bool = Field(default=True, description="Apply automatic violin-bleed phrase re-attribution")
+
+
+class VoiceOverrideRequest(BaseModel):
+    t_start: float = Field(..., description="Override start time in seconds")
+    t_end: float = Field(..., description="Override end time in seconds")
+    target_voice: str = Field(..., description="Target voice ('vocal' or 'violin')")
+    auto_reattribute: bool = Field(default=True, description="Whether automatic violin-bleed re-attribution is enabled")
 
 
 class AnnotationCreateRequest(BaseModel):
@@ -106,6 +122,7 @@ class AnnotationCreateRequest(BaseModel):
     true_label: str = Field(..., min_length=1)
     status: Literal["confirmed", "relabeled", "multi_swara", "rejected"] = Field(...)
     notes: str | None = Field(default=None)
+    auto_reattribute: bool = Field(default=True)
 
 
 class AnalyzeClipRequest(BaseModel):
@@ -212,8 +229,9 @@ def create_api_router(
     cache_dir: Path,
     model_dir: Path,
     annotations_path: Path | None = None,
+    voice_overrides_path: Path | None = None,
 ) -> APIRouter:
-    """Create the FastAPI router bound to ``cache_dir``, ``model_dir``, and ``annotations_path``."""
+    """Create the FastAPI router bound to ``cache_dir``, ``model_dir``, and JSONL stores."""
     router = APIRouter(prefix="/api", tags=["swarascope"])
     resolved_cache = cache_dir.resolve()
     resolved_models = model_dir.resolve()
@@ -221,6 +239,11 @@ def create_api_router(
         annotations_path.resolve()
         if annotations_path is not None
         else (Path(__file__).resolve().parents[1] / "data" / "annotations.jsonl")
+    )
+    resolved_voice_overrides = (
+        voice_overrides_path.resolve()
+        if voice_overrides_path is not None
+        else (Path(__file__).resolve().parents[1] / "data" / "voice_overrides.jsonl")
     )
 
     # Enforce strictly single-concurrency GPU execution so RTX 3060 VRAM stays < 5.5 GiB
@@ -242,6 +265,7 @@ def create_api_router(
         tonic_hz: float | None = Query(default=None, gt=0.0),
         raga: str | None = Query(default=None),
         max_points: int | None = Query(default=None, ge=100, le=50000),
+        auto_reattribute: bool = Query(default=True),
     ) -> dict[str, Any]:
         _validate_clip_id(clip_id, resolved_cache)
         try:
@@ -251,6 +275,8 @@ def create_api_router(
                 tonic_hz=tonic_hz,
                 raga=raga,
                 max_points=max_points,
+                auto_reattribute=auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to load clip analysis: {exc}") from exc
@@ -261,6 +287,7 @@ def create_api_router(
         raga: str | None = Query(default=None),
         voice: str = Query(default="vocal"),
         tonic_hz: float | None = Query(default=None, gt=0.0),
+        auto_reattribute: bool = Query(default=True),
     ) -> dict[str, Any]:
         _validate_clip_id(clip_id, resolved_cache)
         try:
@@ -270,6 +297,8 @@ def create_api_router(
                 raga=raga,
                 voice=voice,
                 tonic_hz=tonic_hz,
+                auto_reattribute=auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -280,6 +309,7 @@ def create_api_router(
     async def get_clip_interplay(
         clip_id: str,
         tonic_hz: float | None = Query(default=None, gt=0.0),
+        auto_reattribute: bool = Query(default=True),
     ) -> dict[str, Any]:
         _validate_clip_id(clip_id, resolved_cache)
         try:
@@ -287,9 +317,70 @@ def create_api_router(
                 resolved_cache,
                 clip_id,
                 tonic_hz=tonic_hz,
+                auto_reattribute=auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to compute interplay: {exc}") from exc
+
+    @router.post("/clips/{clip_id}/voice_override")
+    async def post_voice_override(clip_id: str, body: VoiceOverrideRequest) -> dict[str, Any]:
+        _validate_clip_id(clip_id, resolved_cache)
+        try:
+            record = append_voice_override(
+                resolved_voice_overrides,
+                clip_id=clip_id,
+                t_start=body.t_start,
+                t_end=body.t_end,
+                target_voice=body.target_voice,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        invalidate_clip_caches(resolved_cache, clip_id)
+        clip = load_attributed_clip_contours(
+            resolved_cache,
+            clip_id,
+            auto_reattribute=body.auto_reattribute,
+            voice_overrides_path=resolved_voice_overrides,
+            need_kinematics=False,
+        )
+        n_frames = clip["n_frames"]
+        voc_pct = round(100.0 * float(clip["vocal_voiced"].mean()), 2) if n_frames else 0.0
+        vln_pct = round(100.0 * float(clip["violin_voiced"].mean()), 2) if n_frames else 0.0
+        return {
+            "clip_id": clip_id,
+            "override": record,
+            "overrides": clip["voice_overrides"],
+            "vocal_voiced_pct": voc_pct,
+            "violin_voiced_pct": vln_pct,
+        }
+
+    @router.delete("/clips/{clip_id}/voice_override")
+    async def delete_voice_overrides(
+        clip_id: str,
+        auto_reattribute: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        _validate_clip_id(clip_id, resolved_cache)
+        cleared = clear_voice_overrides(resolved_voice_overrides, clip_id)
+        invalidate_clip_caches(resolved_cache, clip_id)
+        clip = load_attributed_clip_contours(
+            resolved_cache,
+            clip_id,
+            auto_reattribute=auto_reattribute,
+            voice_overrides_path=resolved_voice_overrides,
+            need_kinematics=False,
+        )
+        n_frames = clip["n_frames"]
+        voc_pct = round(100.0 * float(clip["vocal_voiced"].mean()), 2) if n_frames else 0.0
+        vln_pct = round(100.0 * float(clip["violin_voiced"].mean()), 2) if n_frames else 0.0
+        return {
+            "clip_id": clip_id,
+            "cleared": int(cleared),
+            "overrides": clip["voice_overrides"],
+            "vocal_voiced_pct": voc_pct,
+            "violin_voiced_pct": vln_pct,
+        }
 
     @router.get("/clips/{clip_id}/audio")
     async def stream_clip_audio_query(
@@ -340,6 +431,8 @@ def create_api_router(
                 body.end_s,
                 tonic_hz=body.tonic_hz,
                 raga=body.raga,
+                auto_reattribute=body.auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -359,6 +452,8 @@ def create_api_router(
                 max_mae_cents=body.max_mae_cents,
                 octave_invariant=body.octave_invariant,
                 tonic_hz=body.tonic_hz,
+                auto_reattribute=body.auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -379,6 +474,8 @@ def create_api_router(
                 user_hop_ms=body.user_hop_ms,
                 octave_invariant=body.octave_invariant,
                 tonic_hz=body.tonic_hz,
+                auto_reattribute=body.auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -399,6 +496,8 @@ def create_api_router(
                 end_s=body.end_s,
                 tonic_hz=body.tonic_hz,
                 raga=body.raga,
+                auto_reattribute=body.auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
             )
             record = append_annotation(
                 resolved_annotations,

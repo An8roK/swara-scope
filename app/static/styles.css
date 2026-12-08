@@ -343,6 +343,84 @@ body {
   opacity: 0.85;
 }
 
+.bleed-fix-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.bleed-fix-pill:hover {
+  color: var(--text-primary);
+  border-color: var(--border-bright);
+}
+
+.bleed-fix-pill.active {
+  color: #6EE7B7;
+  background: rgba(52, 211, 153, 0.12);
+  border-color: rgba(52, 211, 153, 0.42);
+}
+
+.bleed-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.22);
+  color: #A7F3D0;
+}
+
+.voice-flip-btn {
+  background: rgba(56, 189, 248, 0.1);
+  color: #7DD3FC;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.voice-flip-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.6);
+  color: #E0F2FE;
+}
+
+.voice-flip-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.voice-flip-reset-btn {
+  background: rgba(251, 113, 133, 0.12);
+  color: #FDA4AF;
+  border: 1px solid rgba(251, 113, 133, 0.35);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.voice-flip-reset-btn:hover {
+  background: rgba(251, 113, 133, 0.22);
+  border-color: rgba(251, 113, 133, 0.6);
+}
+
 .toggle-btn {
   background: var(--bg-input);
   color: var(--text-secondary);
