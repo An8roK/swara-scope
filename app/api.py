@@ -29,7 +29,12 @@ from app.analysis import (
 )
 from core import __version__ as CORE_VERSION
 from core.cache import CacheStore, compute_file_sha256, compute_run_key
-from core.gamaka import analyze_kampita, compute_pitch_kinematics, compute_shadowing_lag
+from core.gamaka import (
+    analyze_kampita,
+    compute_pitch_kinematics,
+    compute_shadowing_lag,
+    export_taxonomy,
+)
 from core.ingest import download_youtube_clip, load_wav, parse_timestamp_to_seconds
 from core.pitch import extract_dual_voice_pitch
 from core.separation import (
@@ -163,6 +168,10 @@ def create_api_router(cache_dir: Path, model_dir: Path) -> APIRouter:
     # Enforce strictly single-concurrency GPU execution so RTX 3060 VRAM stays < 5.5 GiB
     gpu_lock = asyncio.Lock()
     jobs: dict[str, dict[str, Any]] = {}
+
+    @router.get("/taxonomy")
+    async def get_taxonomy() -> dict[str, Any]:
+        return export_taxonomy()
 
     @router.get("/clips")
     async def get_clips() -> dict[str, Any]:

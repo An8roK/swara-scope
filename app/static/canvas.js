@@ -108,6 +108,30 @@ function velocityGlowColor(absVelocityCps, alpha) {
 const SHARED_PAD_TOP = 26;
 const SHARED_PAD_BOTTOM = 28;
 
+// 4-Color Gamaka Macro Palette (v0.2.0)
+const GAMAKA_MACRO_COLORS = {
+  0: { hex: "#334155", rgb: "51, 65, 85", label: "Unvoiced" },
+  1: { hex: "#34D399", rgb: "52, 211, 153", label: "Nyasa" },
+  2: { hex: "#F5B041", rgb: "245, 176, 65", label: "Oscillation" },
+  3: { hex: "#F472B6", rgb: "244, 114, 182", label: "Glide/Accent" },
+  4: { hex: "#A78BFA", rgb: "167, 139, 250", label: "Strike" },
+  5: { hex: "#94A3B8", rgb: "148, 163, 184", label: "Transition" },
+};
+
+function formatTreatiseLabel(ev, lens = "unified") {
+  if (!ev) return { text: "", isDimmed: false };
+  const labels = ev.treatise_labels || {};
+  const unified = labels.unified || ev.primitive_id || "";
+  if (lens === "unified") {
+    return { text: unified, isDimmed: false };
+  }
+  const projected = labels[lens];
+  if (projected) {
+    return { text: projected, isDimmed: false };
+  }
+  return { text: `— (${unified})`, isDimmed: true };
+}
+
 class SwaraCanvasView {
   constructor(canvasEl, hoverHudEl) {
     this.canvas = canvasEl;
@@ -135,7 +159,8 @@ class SwaraCanvasView {
     this.ragaKey = "shanmukhapriya";
     this.showVocal = true;
     this.showViolin = true;
-    this.velocityGlow = false;
+    this.ribbonMode = "voice"; // "voice" | "velocity" | "gamaka"
+    this.treatiseLens = "unified"; // "unified" | "ratnakara" | "dasavidha" | "ssp"
 
     // Playback & Loop state
     this.playheadS = 0;
@@ -196,6 +221,26 @@ class SwaraCanvasView {
     this.tMax = Math.max(1, this.duration);
     this.yMin = this.defaultYMin;
     this.yMax = this.defaultYMax;
+    if (this.onViewportChange) this.onViewportChange();
+    this.render();
+  }
+
+  focusTimeWindow(startS, endS) {
+    if (!this.data || this.duration <= 0) return;
+    const mid = 0.5 * (startS + endS);
+    const desiredSpan = Math.min(this.duration, Math.max(3.6, (endS - startS) * 3.2));
+    let nextMin = mid - 0.5 * desiredSpan;
+    let nextMax = mid + 0.5 * desiredSpan;
+    if (nextMin < 0) {
+      nextMin = 0;
+      nextMax = Math.min(this.duration, desiredSpan);
+    }
+    if (nextMax > this.duration) {
+      nextMax = this.duration;
+      nextMin = Math.max(0, this.duration - desiredSpan);
+    }
+    this.tMin = nextMin;
+    this.tMax = nextMax;
     if (this.onViewportChange) this.onViewportChange();
     this.render();
   }
@@ -481,6 +526,8 @@ class SwaraCanvasView {
 
     const isVocal = voiceName === "vocal";
     const baseRgb = isVocal ? "245, 176, 65" : "56, 189, 248";
+    const macroStates = isVocal ? this.data.vocal_states : this.data.violin_states;
+    const mode = this.ribbonMode;
 
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
@@ -505,23 +552,40 @@ class SwaraCanvasView {
 
       const energy = 0.5 * ((rms[i - 1] || 0.4) + (rms[i] || 0.4));
       const cScore = 0.5 * ((conf[i - 1] || 0.6) + (conf[i] || 0.6));
-      const width = (isVocal ? 1.5 : 1.2) + energy * (isVocal ? 2.8 : 2.2);
-      const alpha = Math.max(0.22, Math.min(0.98, 0.26 + 0.72 * cScore));
+      const width = mode === "gamaka"
+        ? (isVocal ? 1.8 + energy * 2.7 : 1.15 + energy * 1.65)
+        : (isVocal ? 1.5 : 1.2) + energy * (isVocal ? 2.8 : 2.2);
+      const alpha = Math.max(0.24, Math.min(0.98, 0.28 + 0.70 * cScore));
 
       let color;
-      if (this.velocityGlow) {
+      let glowColor = null;
+
+      if (mode === "gamaka") {
+        const st = (macroStates && macroStates[i]) ? macroStates[i] : 5;
+        const mInfo = GAMAKA_MACRO_COLORS[st] || GAMAKA_MACRO_COLORS[5];
+        color = `rgba(${mInfo.rgb}, ${alpha.toFixed(3)})`;
+        if (!isVocal) {
+          // Subtle electric cyan halo keeps Violin distinctly readable over Vocal in Gamaka mode
+          glowColor = `rgba(56, 189, 248, ${(alpha * 0.50).toFixed(3)})`;
+        } else if (energy > 0.35) {
+          glowColor = `rgba(${mInfo.rgb}, ${(alpha * 0.22).toFixed(3)})`;
+        }
+      } else if (mode === "velocity") {
         const speed = Math.abs(0.5 * ((vel[i - 1] || 0) + (vel[i] || 0)));
         color = velocityGlowColor(speed, alpha);
+        if (energy > 0.35) {
+          glowColor = velocityGlowColor(Math.abs(vel[i] || 0), alpha * 0.22);
+        }
       } else {
         color = `rgba(${baseRgb}, ${alpha.toFixed(3)})`;
+        if (energy > 0.35) {
+          glowColor = `rgba(${baseRgb}, ${(alpha * 0.22).toFixed(3)})`;
+        }
       }
 
-      // Subtle under-glow for oscilloscope luminance
-      if (energy > 0.35) {
-        ctx.strokeStyle = this.velocityGlow
-          ? velocityGlowColor(Math.abs(vel[i] || 0), alpha * 0.22)
-          : `rgba(${baseRgb}, ${(alpha * 0.22).toFixed(3)})`;
-        ctx.lineWidth = width + 4.2;
+      if (glowColor) {
+        ctx.strokeStyle = glowColor;
+        ctx.lineWidth = !isVocal && mode === "gamaka" ? width + 3.2 : width + 4.2;
         ctx.beginPath();
         ctx.moveTo(x0, y0);
         ctx.lineTo(x1, y1);
@@ -721,6 +785,36 @@ class SwaraCanvasView {
     );
   }
 
+  _findActiveEvent(voice, t) {
+    const events = this.data?.gamaka_events;
+    if (!events || events.length === 0) return null;
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (ev.voice === voice && t >= ev.start_s && t <= ev.end_s) {
+        return ev;
+      }
+    }
+    return null;
+  }
+
+  _formatHoverOrnament(voice, t, idx) {
+    const ev = this._findActiveEvent(voice, t);
+    if (ev) {
+      const proj = formatTreatiseLabel(ev, this.treatiseLens);
+      const mColor = (GAMAKA_MACRO_COLORS[ev.macro_state] || GAMAKA_MACRO_COLORS[5]).hex;
+      const cls = proj.isDimmed ? "opacity:0.65;font-style:italic" : `color:${mColor};font-weight:700`;
+      const misr = ev.is_misrita ? ` <span style="color:#C4B5FD">[Misrita]</span>` : "";
+      return ` · <span style="${cls}">${proj.text}</span>${misr}`;
+    }
+    const states = voice === "vocal" ? this.data.vocal_states : this.data.violin_states;
+    const st = states && states[idx] ? states[idx] : 0;
+    if (st > 0) {
+      const mInfo = GAMAKA_MACRO_COLORS[st] || GAMAKA_MACRO_COLORS[5];
+      return ` · <span style="color:${mInfo.hex}">${mInfo.label}</span>`;
+    }
+    return "";
+  }
+
   _updateHoverHud(x, y) {
     if (!this.hoverHud || !this.data) return;
     if (
@@ -742,16 +836,18 @@ class SwaraCanvasView {
 
     const vc = this.data.vocal.voiced[idx] ? this.data.vocal.cents[idx] : null;
     const ac = this.data.violin.voiced[idx] ? this.data.violin.cents[idx] : null;
+    const vOrn = vc !== null ? this._formatHoverOrnament("vocal", t, idx) : "";
+    const aOrn = ac !== null ? this._formatHoverOrnament("violin", t, idx) : "";
 
     this.hoverHud.innerHTML =
       `<div><span style="color:#94A3B8">t=</span>${t.toFixed(2)}s · ${centsToSwaraLabel(cCursor)}</div>` +
-      `<div style="color:#F5B041">Vocal:  ${vc !== null ? `${vc.toFixed(1)}¢ (${centsToSwaraLabel(vc)})` : "unvoiced"}</div>` +
-      `<div style="color:#38BDF8">Violin: ${ac !== null ? `${ac.toFixed(1)}¢ (${centsToSwaraLabel(ac)})` : "unvoiced"}</div>`;
+      `<div style="color:#F5B041">Vocal:  ${vc !== null ? `${vc.toFixed(1)}¢ (${centsToSwaraLabel(vc)})${vOrn}` : "unvoiced"}</div>` +
+      `<div style="color:#38BDF8">Violin: ${ac !== null ? `${ac.toFixed(1)}¢ (${centsToSwaraLabel(ac)})${aOrn}` : "unvoiced"}</div>`;
 
     this.hoverHud.classList.remove("hidden");
-    const hudW = this.hoverHud.offsetWidth || 210;
+    const hudW = this.hoverHud.offsetWidth || 250;
     const left = x + 14 + hudW > this.cssWidth ? x - hudW - 14 : x + 14;
-    const top = Math.max(8, Math.min(this.cssHeight - 72, y - 14));
+    const top = Math.max(8, Math.min(this.cssHeight - 76, y - 14));
     this.hoverHud.style.left = `${left}px`;
     this.hoverHud.style.top = `${top}px`;
   }
@@ -1196,3 +1292,5 @@ class KdeFingerprintView {
 window.SwaraCanvasView = SwaraCanvasView;
 window.KdeFingerprintView = KdeFingerprintView;
 window.centsToSwaraLabel = centsToSwaraLabel;
+window.GAMAKA_MACRO_COLORS = GAMAKA_MACRO_COLORS;
+window.formatTreatiseLabel = formatTreatiseLabel;

@@ -365,6 +365,10 @@ class SwaraScopeWorkbench {
     this.detectedTonicHz = 138.77;
     this.effectiveTonicHz = 138.77;
     this.activeLoop = null; // { start, end }
+    this.treatiseLens = "unified"; // "unified" | "ratnakara" | "dasavidha" | "ssp"
+    this.currentPhraseEvents = [];
+    this.selectedEventKey = null;
+    this.selectedEvent = null;
     this._phraseFetchTimer = null;
     this._jobPollTimer = null;
 
@@ -423,6 +427,13 @@ class SwaraScopeWorkbench {
       mShadowLag: document.getElementById("mShadowLag"),
       mShadowOctave: document.getElementById("mShadowOctave"),
       mShadowSub: document.getElementById("mShadowSub"),
+      gamakaLegend: document.getElementById("gamakaLegend"),
+      mixBarVocal: document.getElementById("mixBarVocal"),
+      mixBarViolin: document.getElementById("mixBarViolin"),
+      mixPctVocal: document.getElementById("mixPctVocal"),
+      mixPctViolin: document.getElementById("mixPctViolin"),
+      ornamentPillsRow: document.getElementById("ornamentPillsRow"),
+      treatiseInspector: document.getElementById("treatiseInspector"),
       ragaSelect: document.getElementById("ragaSelect"),
       analyzeModal: document.getElementById("analyzeModal"),
       ytUrlInput: document.getElementById("ytUrlInput"),
@@ -555,12 +566,30 @@ class SwaraScopeWorkbench {
       this.phaseView.render();
     });
 
-    // Velocity Glow toggle
-    const velGlowBtn = document.getElementById("velocityGlowBtn");
-    velGlowBtn.addEventListener("click", () => {
-      this.swaraView.velocityGlow = !this.swaraView.velocityGlow;
-      velGlowBtn.classList.toggle("active", this.swaraView.velocityGlow);
-      this.swaraView.render();
+    // 3-way Ribbon Color Mode (Voice | Velocity | Gamaka)
+    document.querySelectorAll(".ribbon-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".ribbon-mode-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const mode = btn.dataset.ribbonMode;
+        this.swaraView.ribbonMode = mode;
+        if (this.el.gamakaLegend) {
+          this.el.gamakaLegend.classList.toggle("hidden", mode !== "gamaka");
+        }
+        this.swaraView.render();
+      });
+    });
+
+    // Cross-Treatise Nomenclature Lens (Unified | Ratnakara | Dasavidha | SSP) — instant client-side re-label
+    document.querySelectorAll(".lens-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".lens-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.treatiseLens = btn.dataset.lens;
+        this.swaraView.treatiseLens = this.treatiseLens;
+        this._renderOrnamentPills(this.currentPhraseEvents);
+        this._renderTreatiseInspector(this.selectedEvent);
+      });
     });
 
     // Reset zoom
@@ -875,9 +904,168 @@ class SwaraScopeWorkbench {
 
       this.phaseView.setMetrics(m);
       this._renderMetricCards(m);
+
+      const mixSummary = useLoopKde ? m.phrase_gamaka_summary : (this.analysisData?.gamaka_summary || m.phrase_gamaka_summary);
+      if (mixSummary) {
+        this._renderGamakaMix(mixSummary);
+      }
+
+      const events = m.phrase_events || [];
+      this.currentPhraseEvents = events;
+      // Preserve currently selected ornament if still present; otherwise auto-highlight first non-nyasa ornament
+      if (this.selectedEventKey) {
+        const stillThere = events.find((e) => this._eventKey(e) === this.selectedEventKey);
+        if (!stillThere) {
+          this.selectedEvent = events.find((e) => e.macro_state !== 1) || events[0] || null;
+          this.selectedEventKey = this.selectedEvent ? this._eventKey(this.selectedEvent) : null;
+        } else {
+          this.selectedEvent = stillThere;
+        }
+      } else {
+        this.selectedEvent = events.find((e) => e.macro_state !== 1) || events[0] || null;
+        this.selectedEventKey = this.selectedEvent ? this._eventKey(this.selectedEvent) : null;
+      }
+      this._renderOrnamentPills(events);
+      this._renderTreatiseInspector(this.selectedEvent);
     } catch (_) {
       // Ignore transient aborts during rapid loop dragging
     }
+  }
+
+  _eventKey(ev) {
+    return `${ev.voice}:${ev.primitive_id}:${ev.start_s.toFixed(3)}:${ev.end_s.toFixed(3)}`;
+  }
+
+  _renderGamakaMix(summary) {
+    const fillBar = (barEl, pctEl, stats) => {
+      if (!barEl || !stats) return;
+      const segs = [
+        { pct: stats.nyasa_pct || 0, color: "#34D399", name: "Nyasa" },
+        { pct: stats.oscillation_pct || 0, color: "#F5B041", name: "Oscillation" },
+        { pct: stats.glide_accent_pct || 0, color: "#F472B6", name: "Glide/Accent" },
+        { pct: stats.strike_compound_pct || 0, color: "#A78BFA", name: "Strike" },
+        { pct: stats.transition_pct || 0, color: "#64748B", name: "Transition" },
+      ];
+      barEl.innerHTML = segs
+        .filter((s) => s.pct > 0.2)
+        .map((s) => `<span class="sb-seg" style="width:${s.pct.toFixed(1)}%;background:${s.color}" title="${s.name}: ${s.pct.toFixed(1)}%"></span>`)
+        .join("");
+      if (pctEl) {
+        pctEl.textContent = `N ${Math.round(stats.nyasa_pct || 0)}% · O ${Math.round(stats.oscillation_pct || 0)}% · G ${Math.round(stats.glide_accent_pct || 0)}% · S ${Math.round(stats.strike_compound_pct || 0)}%`;
+      }
+    };
+    fillBar(this.el.mixBarVocal, this.el.mixPctVocal, summary.vocal);
+    fillBar(this.el.mixBarViolin, this.el.mixPctViolin, summary.violin);
+  }
+
+  _formatPillMeta(ev) {
+    if (ev.macro_state === 2 && ev.rate_hz > 0) {
+      return `${ev.anchor_swara} · ${ev.rate_hz.toFixed(1)} Hz`;
+    }
+    if (ev.macro_state === 3 && Math.abs(ev.delta_cents) >= 60) {
+      const arrow = ev.delta_cents >= 0 ? "↑" : "↓";
+      return `${arrow} ${ev.delta_cents >= 0 ? "+" : ""}${Math.round(ev.delta_cents)}¢`;
+    }
+    return `${ev.anchor_swara} · ${(ev.duration_s * 1000).toFixed(0)}ms`;
+  }
+
+  _renderOrnamentPills(events) {
+    const row = this.el.ornamentPillsRow;
+    if (!row) return;
+    if (!events || events.length === 0) {
+      row.innerHTML = `<span class="pill-empty">No ornaments detected in active window</span>`;
+      return;
+    }
+
+    row.innerHTML = "";
+    for (const ev of events) {
+      const key = this._eventKey(ev);
+      const mInfo = GAMAKA_MACRO_COLORS[ev.macro_state] || GAMAKA_MACRO_COLORS[5];
+      const proj = formatTreatiseLabel(ev, this.treatiseLens);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ornament-pill" + (key === this.selectedEventKey ? " selected" : "");
+      btn.style.borderColor = `${mInfo.hex}66`;
+
+      const vTag = ev.voice === "vocal" ? "VCL" : "VLN";
+      const labelHtml = proj.isDimmed
+        ? `<span class="pill-dim">${proj.text}</span>`
+        : `<span>${proj.text}</span>`;
+      const misritaHtml = ev.is_misrita ? `<span class="pill-misrita">M</span>` : "";
+
+      btn.innerHTML =
+        `<i class="pill-dot" style="background:${mInfo.hex}"></i>` +
+        `<span class="pill-voice ${ev.voice}">${vTag}</span>` +
+        `${labelHtml}` +
+        `<span style="color:#94A3B8">· ${this._formatPillMeta(ev)}</span>` +
+        misritaHtml;
+
+      btn.addEventListener("click", () => this._selectOrnamentEvent(ev));
+      row.appendChild(btn);
+    }
+  }
+
+  _selectOrnamentEvent(ev) {
+    this.selectedEvent = ev;
+    this.selectedEventKey = this._eventKey(ev);
+    this._renderOrnamentPills(this.currentPhraseEvents);
+    this._renderTreatiseInspector(ev);
+
+    // Snap Swara-Canvas loop to [start - 0.15s, end + 0.15s] clamped and zoom/center view
+    const dur = this.analysisData ? this.analysisData.duration_s : ev.end_s + 0.15;
+    const loopStart = Math.max(0, ev.start_s - 0.15);
+    const loopEnd = Math.min(dur, ev.end_s + 0.15);
+
+    this.swaraView.focusTimeWindow(loopStart, loopEnd);
+    this.setActiveLoop(loopStart, loopEnd, true);
+  }
+
+  _renderTreatiseInspector(ev) {
+    const box = this.el.treatiseInspector;
+    if (!box) return;
+    if (!ev) {
+      box.innerHTML = `<span class="insp-placeholder">Click any ornament pill to loop &amp; inspect cross-treatise nomenclature</span>`;
+      return;
+    }
+
+    const mInfo = GAMAKA_MACRO_COLORS[ev.macro_state] || GAMAKA_MACRO_COLORS[5];
+    const lbls = ev.treatise_labels || {};
+    const voiceLabel = ev.voice === "vocal" ? "Vocal" : "Violin";
+    const voiceColor = ev.voice === "vocal" ? "#F5B041" : "#38BDF8";
+
+    const physBits = [
+      `${ev.anchor_swara} (${ev.anchor_cents.toFixed(0)}¢)`,
+      `${ev.duration_s.toFixed(2)}s`,
+    ];
+    if (ev.rate_hz > 0) physBits.push(`${ev.rate_hz.toFixed(2)} Hz`);
+    if (ev.excursion_cents > 0) physBits.push(`${ev.excursion_cents.toFixed(0)}¢ exc`);
+    if (Math.abs(ev.delta_cents) >= 35) {
+      physBits.push(`Δ ${ev.delta_cents >= 0 ? "+" : ""}${ev.delta_cents.toFixed(0)}¢`);
+    }
+    physBits.push(`conf ${(ev.confidence * 100).toFixed(0)}%`);
+
+    const chip = (name, val) => {
+      if (val) {
+        return `<span class="insp-chip"><span class="chip-k">${name}</span><span class="chip-v">${val}</span></span>`;
+      }
+      return `<span class="insp-chip"><span class="chip-k">${name}</span><span class="chip-v dim">—</span></span>`;
+    };
+
+    const misritaBadge = ev.is_misrita ? `<span class="insp-misrita-badge">Misrita</span>` : "";
+
+    box.innerHTML =
+      `<div class="insp-telemetry">` +
+        `<span style="color:${voiceColor};font-weight:700">${voiceLabel}</span>` +
+        `<span style="color:${mInfo.hex};font-weight:700">${lbls.unified || ev.primitive_id}</span>` +
+        `<span style="color:#94A3B8">${physBits.join(" · ")}</span>` +
+        misritaBadge +
+      `</div>` +
+      `<div class="insp-treatises">` +
+        chip("Ratnakara", lbls.ratnakara) +
+        chip("Dasavidha", lbls.dasavidha) +
+        chip("SSP", lbls.ssp) +
+      `</div>`;
   }
 
   _renderMetricCards(m) {

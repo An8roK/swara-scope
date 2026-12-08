@@ -49,7 +49,7 @@ body {
 /* Main Full-Viewport Studio Grid */
 .workbench-shell {
   display: grid;
-  grid-template-rows: 52px 42px 1fr 56px 218px;
+  grid-template-rows: 52px 42px 1fr 54px 268px;
   height: 100vh;
   width: 100vw;
   background: var(--bg-obsidian);
@@ -379,6 +379,39 @@ body {
   border-color: var(--border-bright);
 }
 
+.gamaka-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.gl-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.gl-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.gl-vln-note {
+  color: var(--violin-cyan);
+  font-size: 10px;
+  opacity: 0.85;
+}
+
 .hint-text {
   font-size: 11px;
   color: var(--text-muted);
@@ -630,9 +663,9 @@ body {
 /* Bottom Dock — Gamaka Microscope */
 .microscope-dock {
   display: grid;
-  grid-template-columns: 1.15fr 1.85fr;
-  gap: 12px;
-  padding: 10px 14px;
+  grid-template-columns: 1.05fr 1.95fr;
+  gap: 10px;
+  padding: 8px 14px 10px;
   background: #0D111A;
   min-height: 0;
 }
@@ -645,6 +678,7 @@ body {
   border-radius: 8px;
   padding: 8px 10px;
   min-height: 0;
+  min-width: 0;
 }
 
 .panel-header {
@@ -653,11 +687,14 @@ body {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
+  min-width: 0;
 }
 
 .panel-title-wrap {
   display: flex;
   align-items: baseline;
+  gap: 8px;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
 }
@@ -668,13 +705,14 @@ body {
   color: var(--text-primary);
   letter-spacing: 0.01em;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .panel-subtitle {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--text-muted);
-  margin-left: 8px;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -686,23 +724,6 @@ body {
   gap: 6px;
   flex-shrink: 0;
 }
-
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--text-secondary);
-}
-
-.legend-item .swatch {
-  display: inline-block;
-  width: 9px;
-  height: 3px;
-  border-radius: 2px;
-}
-
-.legend-item.vocal .swatch { background: var(--vocal-gold); }
-.legend-item.violin .swatch { background: var(--violin-cyan); }
 
 .phase-canvas-wrap {
   position: relative;
@@ -720,12 +741,21 @@ body {
   height: 100%;
 }
 
+/* Right Side: Compact Metrics + Gamaka Tray */
+.microscope-right {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  min-height: 0;
+}
+
 /* Metric Cards Grid */
 .metrics-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 10px;
-  min-height: 0;
+  gap: 8px;
+  flex: 0 0 auto;
 }
 
 .metric-card {
@@ -734,8 +764,8 @@ body {
   justify-content: space-between;
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  padding: 10px 12px;
+  border-radius: 7px;
+  padding: 7px 10px;
 }
 
 .metric-card.highlight-card {
@@ -744,7 +774,7 @@ body {
 }
 
 .metric-label {
-  font-size: 10.5px;
+  font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-secondary);
@@ -754,8 +784,8 @@ body {
 .metric-pair {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin: 6px 0;
+  gap: 3px;
+  margin: 4px 0;
 }
 
 .metric-voice {
@@ -765,7 +795,7 @@ body {
 }
 
 .mv-tag {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -776,7 +806,7 @@ body {
 
 .mv-val {
   font-family: var(--font-mono);
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 700;
   color: var(--text-primary);
 }
@@ -784,51 +814,274 @@ body {
 .metric-stack {
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  margin: 6px 0;
+  gap: 4px;
+  margin: 4px 0;
 }
 
 .anchor-row {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .mono-val {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 10.5px;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .lag-hero {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
-  margin: 12px 0;
+  gap: 6px;
+  margin: 6px 0;
 }
 
 .lag-val {
   font-family: var(--font-mono);
-  font-size: 26px;
+  font-size: 21px;
   font-weight: 700;
   color: var(--violin-cyan);
 }
 
 .octave-badge {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 10px;
   color: var(--text-secondary);
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
-  padding: 2px 6px;
+  padding: 1px 5px;
 }
 
 .metric-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Gamaka Mix Bar, Ornament Pills & Cross-Treatise Inspector */
+.gamaka-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 7px 10px;
+}
+
+.gamaka-mix-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.tray-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.mix-bar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.mix-voice-tag {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.mix-voice-tag.vocal { color: var(--vocal-gold); }
+.mix-voice-tag.violin { color: var(--violin-cyan); }
+
+.stacked-bar {
+  display: flex;
+  flex: 1 1 auto;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #1A2233;
+  border: 1px solid #243047;
+}
+
+.sb-seg {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+
+.mix-pct-text {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.ornament-pills-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 0;
+  flex: 0 0 auto;
+  scrollbar-width: thin;
+  scrollbar-color: #334155 transparent;
+}
+
+.ornament-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #0B0E14;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: transform 0.1s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.ornament-pill:hover {
+  transform: translateY(-1px);
+  background: var(--bg-elevated);
+}
+
+.ornament-pill.selected {
+  box-shadow: 0 0 0 1.5px #E6EDF7;
+  background: var(--bg-elevated);
+}
+
+.ornament-pill .pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.ornament-pill .pill-voice {
+  font-size: 9px;
+  font-weight: 700;
+  opacity: 0.85;
+}
+
+.ornament-pill .pill-voice.vocal { color: var(--vocal-gold); }
+.ornament-pill .pill-voice.violin { color: var(--violin-cyan); }
+
+.ornament-pill .pill-dim {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.ornament-pill .pill-misrita {
+  font-size: 8.5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(167, 139, 250, 0.22);
+  color: #DDD6FE;
+  border: 1px solid rgba(167, 139, 250, 0.45);
+}
+
+.pill-empty {
   font-size: 10.5px;
   color: var(--text-muted);
-  line-height: 1.35;
+  font-style: italic;
+}
+
+.treatise-inspector {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: #090C12;
+  border: 1px solid #1C263B;
+  border-radius: 5px;
+  padding: 5px 9px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  min-height: 28px;
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.insp-placeholder {
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11px;
+}
+
+.insp-telemetry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.insp-treatises {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.insp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(30, 41, 59, 0.65);
+  border: 1px solid var(--border-subtle);
+  font-size: 10px;
+}
+
+.insp-chip .chip-k {
+  color: var(--text-muted);
+  font-size: 9px;
+  text-transform: uppercase;
+}
+
+.insp-chip .chip-v {
+  color: #E2E8F0;
+  font-weight: 600;
+}
+
+.insp-chip .chip-v.dim {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.insp-misrita-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(167, 139, 250, 0.22);
+  color: #DDD6FE;
+  border: 1px solid rgba(167, 139, 250, 0.5);
 }
 
 /* Modal */

@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.1.2</span>
+          <span class="brand-badge">v0.2.0</span>
         </div>
       </div>
 
@@ -84,14 +84,38 @@
         <button id="toggleViolinBtn" class="voice-pill violin active" type="button">
           <span class="dot"></span>Violin <span id="violinCovLabel" class="cov-val">--%</span>
         </button>
-        <button id="velocityGlowBtn" class="toggle-btn" type="button" title="Color pitch ribbons by |dc/dt| speed: cool steady nyasa vs hot rapid kampita/jaru">
-          ⚡ Velocity Glow
-        </button>
+      </div>
+
+      <div class="control-group">
+        <span class="field-label">Color</span>
+        <div class="segmented" role="group" aria-label="Ribbon color mode">
+          <button class="seg-btn ribbon-mode-btn active" type="button" data-ribbon-mode="voice">Voice</button>
+          <button class="seg-btn ribbon-mode-btn" type="button" data-ribbon-mode="velocity">Velocity</button>
+          <button class="seg-btn ribbon-mode-btn" type="button" data-ribbon-mode="gamaka">Gamaka</button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <span class="field-label">Lens</span>
+        <div class="segmented" role="group" aria-label="Treatise nomenclature lens">
+          <button class="seg-btn lens-btn active" type="button" data-lens="unified">Unified</button>
+          <button class="seg-btn lens-btn" type="button" data-lens="ratnakara">Ratnakara</button>
+          <button class="seg-btn lens-btn" type="button" data-lens="dasavidha">Dasavidha</button>
+          <button class="seg-btn lens-btn" type="button" data-lens="ssp">SSP</button>
+        </div>
+      </div>
+
+      <div id="gamakaLegend" class="gamaka-legend hidden" aria-label="Gamaka macro color legend">
+        <span class="gl-item"><i class="gl-dot" style="background:#34D399"></i>Nyasa</span>
+        <span class="gl-item"><i class="gl-dot" style="background:#F5B041"></i>Oscillation</span>
+        <span class="gl-item"><i class="gl-dot" style="background:#F472B6"></i>Glide/Accent</span>
+        <span class="gl-item"><i class="gl-dot" style="background:#A78BFA"></i>Strike</span>
+        <span class="gl-item gl-vln-note">(Violin: cyan halo)</span>
       </div>
 
       <div class="control-group right-aligned">
         <button id="resetZoomBtn" class="ghost-btn" type="button" title="Reset horizontal & vertical zoom">Reset View</button>
-        <span class="hint-text">Click: Seek · Drag: Loop · Wheel: Zoom Time · Shift+Wheel: Zoom Cents</span>
+        <span class="hint-text">Click: Seek · Drag: Loop · Wheel: Zoom</span>
       </div>
     </section>
 
@@ -196,64 +220,91 @@
         </div>
       </div>
 
-      <div class="metrics-grid">
-        <!-- Card 1: Kampita Rate -->
-        <article class="metric-card">
-          <div class="metric-label">Kampita Oscillation Rate</div>
-          <div class="metric-pair">
-            <div class="metric-voice vocal">
-              <span class="mv-tag">Vocal</span>
-              <span id="mVocalRate" class="mv-val">-- Hz</span>
+      <div class="microscope-right">
+        <div class="metrics-grid">
+          <!-- Card 1: Kampita Rate -->
+          <article class="metric-card">
+            <div class="metric-label">Kampita Rate</div>
+            <div class="metric-pair">
+              <div class="metric-voice vocal">
+                <span class="mv-tag">Vocal</span>
+                <span id="mVocalRate" class="mv-val">-- Hz</span>
+              </div>
+              <div class="metric-voice violin">
+                <span class="mv-tag">Violin</span>
+                <span id="mViolinRate" class="mv-val">-- Hz</span>
+              </div>
             </div>
-            <div class="metric-voice violin">
-              <span class="mv-tag">Violin</span>
-              <span id="mViolinRate" class="mv-val">-- Hz</span>
-            </div>
-          </div>
-          <div id="mRateSub" class="metric-sub">Dominant oscillation frequency (2–10 Hz)</div>
-        </article>
+            <div id="mRateSub" class="metric-sub">Dominant rate (2–10 Hz)</div>
+          </article>
 
-        <!-- Card 2: Local Kampita Excursion -->
-        <article class="metric-card">
-          <div class="metric-label">Local Kampita Excursion</div>
-          <div class="metric-pair">
-            <div class="metric-voice vocal">
-              <span class="mv-tag">Vocal</span>
-              <span id="mVocalP2P" class="mv-val">-- ¢</span>
+          <!-- Card 2: Local Kampita Excursion -->
+          <article class="metric-card">
+            <div class="metric-label">Local Kampita</div>
+            <div class="metric-pair">
+              <div class="metric-voice vocal">
+                <span class="mv-tag">Vocal</span>
+                <span id="mVocalP2P" class="mv-val">-- ¢</span>
+              </div>
+              <div class="metric-voice violin">
+                <span class="mv-tag">Violin</span>
+                <span id="mViolinP2P" class="mv-val">-- ¢</span>
+              </div>
             </div>
-            <div class="metric-voice violin">
-              <span class="mv-tag">Violin</span>
-              <span id="mViolinP2P" class="mv-val">-- ¢</span>
-            </div>
-          </div>
-          <div id="mExcursionSub" class="metric-sub">True local oscillation width (detrended &gt;1.5 Hz)</div>
-        </article>
+            <div id="mExcursionSub" class="metric-sub">Local oscillation swing</div>
+          </article>
 
-        <!-- Card 3: Anchor / Crest / Trough & Phrase Range -->
-        <article class="metric-card">
-          <div class="metric-label">Anchor · Range &amp; Phrase Span</div>
-          <div class="metric-stack">
-            <div class="anchor-row vocal">
-              <span class="mv-tag">Vocal</span>
-              <span id="mVocalAnchor" class="mono-val">--</span>
+          <!-- Card 3: Anchor / Crest / Trough & Phrase Range -->
+          <article class="metric-card">
+            <div class="metric-label">Anchor · Span</div>
+            <div class="metric-stack">
+              <div class="anchor-row vocal">
+                <span class="mv-tag">Vocal</span>
+                <span id="mVocalAnchor" class="mono-val">--</span>
+              </div>
+              <div class="anchor-row violin">
+                <span class="mv-tag">Violin</span>
+                <span id="mViolinAnchor" class="mono-val">--</span>
+              </div>
             </div>
-            <div class="anchor-row violin">
-              <span class="mv-tag">Violin</span>
-              <span id="mViolinAnchor" class="mono-val">--</span>
-            </div>
-          </div>
-          <div class="metric-sub">KDE mode anchor, [5th..95th¢] &amp; overall phrase span</div>
-        </article>
+            <div class="metric-sub">Mode, [5th..95th] &amp; span</div>
+          </article>
 
-        <!-- Card 4: DTW Shadowing Lag -->
-        <article class="metric-card highlight-card">
-          <div class="metric-label">Phrase DTW Shadowing Lag</div>
-          <div class="lag-hero">
-            <span id="mShadowLag" class="lag-val">-- ms</span>
-            <span id="mShadowOctave" class="octave-badge">0¢ oct</span>
+          <!-- Card 4: DTW Shadowing Lag -->
+          <article class="metric-card highlight-card">
+            <div class="metric-label">DTW Shadow Lag</div>
+            <div class="lag-hero">
+              <span id="mShadowLag" class="lag-val">-- ms</span>
+              <span id="mShadowOctave" class="octave-badge">0¢</span>
+            </div>
+            <div id="mShadowSub" class="metric-sub">Violin vs Vocal · dist -- ¢</div>
+          </article>
+        </div>
+
+        <!-- Gamaka Mix Bar + Click-to-Loop Ornament Pills + Cross-Treatise Inspector -->
+        <div class="gamaka-tray">
+          <div class="gamaka-mix-row">
+            <span class="tray-label">Gamaka Mix</span>
+            <div class="mix-bar-group">
+              <span class="mix-voice-tag vocal">VCL</span>
+              <div id="mixBarVocal" class="stacked-bar" title="Vocal macro gamaka mix"></div>
+              <span id="mixPctVocal" class="mix-pct-text">--</span>
+            </div>
+            <div class="mix-bar-group">
+              <span class="mix-voice-tag violin">VLN</span>
+              <div id="mixBarViolin" class="stacked-bar" title="Violin macro gamaka mix"></div>
+              <span id="mixPctViolin" class="mix-pct-text">--</span>
+            </div>
           </div>
-          <div id="mShadowSub" class="metric-sub">Violin trailing Vocal · DTW dist -- ¢</div>
-        </article>
+
+          <div id="ornamentPillsRow" class="ornament-pills-row" aria-label="Detected ornament pills">
+            <span class="pill-empty">Loading detected ornaments…</span>
+          </div>
+
+          <div id="treatiseInspector" class="treatise-inspector">
+            <span class="insp-placeholder">Click any ornament pill to loop &amp; inspect cross-treatise nomenclature</span>
+          </div>
+        </div>
       </div>
     </section>
   </div>

@@ -100,12 +100,23 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.1.2" in res.text
+    assert "v0.2.0" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
     assert "phaseCanvas" in res.text
     assert "Folded 1-Oct" in res.text
     assert "Fold Oct" in res.text
+    assert "Ratnakara" in res.text
+    assert "Dasavidha" in res.text
+    assert "ornamentPillsRow" in res.text
+
+    tax_res = client.get("/api/taxonomy")
+    assert tax_res.status_code == 200
+    tax = tax_res.json()
+    assert tax["count"] == 25
+    assert len(tax["lenses"]) == 4
+    assert len(tax["macro_states"]) == 6
+    assert all(p["primitive_id"] != "dhatu" for p in tax["primitives"])
 
     for asset in ("styles.css", "canvas.js", "audio.js", "microscope.js", "favicon.svg"):
         asset_res = client.get(f"/static/{asset}")
@@ -190,6 +201,13 @@ def test_list_clips_and_analysis_with_live_tonic_nudge(
     assert {"swara", "nominal_cents", "vocal_peak_cents", "violin_peak_cents", "delta_cents"}.issubset(
         fk["swara_peaks"][0].keys()
     )
+    assert len(base["vocal_states"]) == 401
+    assert len(base["violin_states"]) == 401
+    assert "vocal" in base["gamaka_summary"] and "violin" in base["gamaka_summary"]
+    assert len(base["gamaka_events"]) >= 2
+    assert {"primitive_id", "macro_state", "treatise_labels", "is_misrita"}.issubset(
+        base["gamaka_events"][0].keys()
+    )
 
     # Live shruti nudge (+100 cents higher tonic => cents should shift by -100 cents)
     nudged_tonic_hz = FIXTURE_TONIC_HZ * (2.0 ** (100.0 / 1200.0))
@@ -232,6 +250,8 @@ def test_phrase_metrics_endpoint(fixture_cache_and_client: tuple[Path, str, Test
     assert "folded_kde" in m
     assert len(m["folded_kde"]["grid_cents"]) == 241
     assert len(m["folded_kde"]["swara_peaks"]) >= 1
+    assert "phrase_gamaka_summary" in m and "phrase_events" in m
+    assert len(m["phrase_events"]) >= 1
     assert m["shadowing"]["lag_ms"] == pytest.approx(250.0, abs=25.0)
 
     # Invalid window returns 422
@@ -316,12 +336,18 @@ def test_real_cached_slices_if_present() -> None:
     an = an_res.json()
     assert an["frames"] > 100
     assert math.isfinite(an["tonic"]["detected_hz"])
+    assert len(an["vocal_states"]) == an["frames"]
+    assert len(an["violin_states"]) == an["frames"]
+    assert len(an["gamaka_events"]) >= 5
 
     d0 = an["view_defaults"]["default_phrase_start_s"]
     d1 = an["view_defaults"]["default_phrase_end_s"]
     pm_res = client.post(f"/api/clips/{first_id}/phrase_metrics", json={"start_s": d0, "end_s": d1})
     assert pm_res.status_code == 200
-    assert len(pm_res.json()["kde"]["grid_cents"]) > 100
+    pm = pm_res.json()
+    assert len(pm["kde"]["grid_cents"]) > 100
+    assert "phrase_gamaka_summary" in pm
+    assert len(pm["phrase_events"]) >= 1
 
     rng_res = client.get(
         f"/api/clips/{first_id}/audio/vocal",

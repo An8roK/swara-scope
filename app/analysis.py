@@ -19,9 +19,13 @@ import soundfile as sf
 from scipy.ndimage import gaussian_filter1d
 
 from core.gamaka import (
+    GamakaSegmentationResult,
+    MacroState,
     analyze_kampita,
     compute_pitch_kinematics,
     compute_shadowing_lag,
+    segment_gamakas,
+    summarize_macro_states,
 )
 from core.pitch import hz_to_note_and_kattai
 
@@ -482,6 +486,60 @@ def find_default_phrase_window(
     return round(start_s, 2), round(end_s, 2)
 
 
+# In-memory memoization of clip-level gamaka segmentation keyed by
+# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz) for < 50 ms warm API calls.
+_SEGMENTATION_CACHE: dict[tuple[str, str, int, float], tuple[GamakaSegmentationResult, GamakaSegmentationResult]] = {}
+_SEGMENTATION_CACHE_MAX = 32
+
+
+def get_cached_clip_segmentation(
+    cache_dir: Path,
+    clip_id: str,
+    df: pd.DataFrame,
+    *,
+    vocal_cents: np.ndarray,
+    vocal_vel: np.ndarray,
+    vocal_voiced: np.ndarray,
+    vocal_rms: np.ndarray,
+    violin_cents: np.ndarray,
+    violin_vel: np.ndarray,
+    violin_voiced: np.ndarray,
+    violin_rms: np.ndarray,
+    eff_tonic_hz: float,
+) -> tuple[GamakaSegmentationResult, GamakaSegmentationResult]:
+    """Compute or retrieve cached Vocal + Violin two-tier gamaka segmentation."""
+    parquet_path = cache_dir / clip_id / "pitch_curves.parquet"
+    mtime_ns = parquet_path.stat().st_mtime_ns if parquet_path.is_file() else 0
+    cache_key = (str(cache_dir.resolve()), clip_id, mtime_ns, round(float(eff_tonic_hz), 4))
+
+    cached = _SEGMENTATION_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    vocal_seg = segment_gamakas(
+        times,
+        vocal_cents,
+        vocal_vel,
+        vocal_voiced,
+        rms=vocal_rms,
+        voice="vocal",
+    )
+    violin_seg = segment_gamakas(
+        times,
+        violin_cents,
+        violin_vel,
+        violin_voiced,
+        rms=violin_rms,
+        voice="violin",
+    )
+
+    if len(_SEGMENTATION_CACHE) >= _SEGMENTATION_CACHE_MAX:
+        _SEGMENTATION_CACHE.pop(next(iter(_SEGMENTATION_CACHE)))
+    _SEGMENTATION_CACHE[cache_key] = (vocal_seg, violin_seg)
+    return vocal_seg, violin_seg
+
+
 def build_clip_analysis_payload(
     cache_dir: Path,
     clip_id: str,
@@ -535,6 +593,26 @@ def build_clip_analysis_payload(
     violin_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "violin"), n_frames, hop_s=dt_s)
     vocal_conf = compute_voicing_confidence(vocal_voiced, vocal_rms)
     violin_conf = compute_voicing_confidence(violin_voiced, violin_rms)
+
+    # Two-tier Viterbi + fine-grained gamaka segmentation (cached by clip_id + tonic_hz)
+    vocal_seg, violin_seg = get_cached_clip_segmentation(
+        cache_dir,
+        clip_id,
+        df,
+        vocal_cents=vocal_cents,
+        vocal_vel=vocal_vel,
+        vocal_voiced=vocal_voiced,
+        vocal_rms=vocal_rms,
+        violin_cents=violin_cents,
+        violin_vel=violin_vel,
+        violin_voiced=violin_voiced,
+        violin_rms=violin_rms,
+        eff_tonic_hz=eff_tonic_hz,
+    )
+    merged_events = sorted(
+        [ev.to_dict() for ev in vocal_seg.events] + [ev.to_dict() for ev in violin_seg.events],
+        key=lambda e: (e["start_s"], e["voice"]),
+    )
 
     # Full-clip KDE curves (multi-octave + periodic 1-octave folded) at full 10 ms resolution
     vocal_kde = compute_kde_curve(vocal_cents, vocal_voiced)
@@ -608,6 +686,13 @@ def build_clip_analysis_payload(
             "violin_density": [round(float(x), 4) for x in violin_kde],
         },
         "folded_kde": folded_kde,
+        "vocal_states": [int(x) for x in vocal_seg.states[sl]],
+        "violin_states": [int(x) for x in violin_seg.states[sl]],
+        "gamaka_summary": {
+            "vocal": vocal_seg.summary,
+            "violin": violin_seg.summary,
+        },
+        "gamaka_events": merged_events,
         "clip_gamaka": meta.get("gamaka") or {},
         "source": meta.get("source") or {},
     }
@@ -689,15 +774,64 @@ def compute_phrase_metrics_payload(
 
     base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
     times = df["time_s"].to_numpy(dtype=np.float64)
+    n_frames = times.shape[0]
+    dt_s = float(np.median(np.diff(times))) if n_frames >= 2 else 0.01
     mask = (times >= float(start_s)) & (times <= float(end_s))
     if not np.any(mask):
         raise ValueError(f"No pitch frames inside [{start_s:.2f}s, {end_s:.2f}s].")
 
+    full_vocal_c, eff_tonic_hz = _apply_tonic_shift(df["vocal_cents"].to_numpy(dtype=np.float64), base_tonic_hz, tonic_hz)
+    full_violin_c, _ = _apply_tonic_shift(df["violin_cents"].to_numpy(dtype=np.float64), base_tonic_hz, tonic_hz)
+    full_vocal_v = df["vocal_voiced"].to_numpy(dtype=bool) & np.isfinite(full_vocal_c)
+    full_violin_v = df["violin_voiced"].to_numpy(dtype=bool) & np.isfinite(full_violin_c)
+    full_vocal_vel = (
+        df["vocal_velocity_cps"].to_numpy(dtype=np.float64)
+        if "vocal_velocity_cps" in df.columns
+        else np.zeros(n_frames, dtype=np.float64)
+    )
+    full_violin_vel = (
+        df["violin_velocity_cps"].to_numpy(dtype=np.float64)
+        if "violin_velocity_cps" in df.columns
+        else np.zeros(n_frames, dtype=np.float64)
+    )
+    vocal_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "vocal"), n_frames, hop_s=dt_s)
+    violin_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "violin"), n_frames, hop_s=dt_s)
+
+    vocal_seg, violin_seg = get_cached_clip_segmentation(
+        cache_dir,
+        clip_id,
+        df,
+        vocal_cents=full_vocal_c,
+        vocal_vel=full_vocal_vel,
+        vocal_voiced=full_vocal_v,
+        vocal_rms=vocal_rms,
+        violin_cents=full_violin_c,
+        violin_vel=full_violin_vel,
+        violin_voiced=full_violin_v,
+        violin_rms=violin_rms,
+        eff_tonic_hz=eff_tonic_hz,
+    )
+
+    phrase_gamaka_summary = {
+        "vocal": summarize_macro_states(vocal_seg.states[mask]),
+        "violin": summarize_macro_states(violin_seg.states[mask]),
+    }
+    phrase_events = sorted(
+        [
+            ev.to_dict()
+            for ev in (*vocal_seg.events, *violin_seg.events)
+            if ev.end_s >= float(start_s)
+            and ev.start_s <= float(end_s)
+            and ev.macro_state != int(MacroState.TRANSITION)
+        ],
+        key=lambda e: (e["start_s"], e["voice"]),
+    )
+
     t_win = times[mask]
-    vocal_c, eff_tonic_hz = _apply_tonic_shift(df["vocal_cents"].to_numpy(dtype=np.float64)[mask], base_tonic_hz, tonic_hz)
-    violin_c, _ = _apply_tonic_shift(df["violin_cents"].to_numpy(dtype=np.float64)[mask], base_tonic_hz, tonic_hz)
-    vocal_v = df["vocal_voiced"].to_numpy(dtype=bool)[mask] & np.isfinite(vocal_c)
-    violin_v = df["violin_voiced"].to_numpy(dtype=bool)[mask] & np.isfinite(violin_c)
+    vocal_c = full_vocal_c[mask]
+    violin_c = full_violin_c[mask]
+    vocal_v = full_vocal_v[mask]
+    violin_v = full_violin_v[mask]
 
     vocal_summary = _summarize_voice_phrase(t_win, vocal_c, vocal_v)
     violin_summary = _summarize_voice_phrase(t_win, violin_c, violin_v)
@@ -737,6 +871,8 @@ def compute_phrase_metrics_payload(
             "violin_density": violin_summary["kde_density"],
         },
         "folded_kde": folded_kde,
+        "phrase_gamaka_summary": phrase_gamaka_summary,
+        "phrase_events": phrase_events,
         "shadowing": {
             "lag_ms": None if shadow.aligned_frames == 0 or not math.isfinite(shadow.lag_ms) else round(float(shadow.lag_ms), 1),
             "lag_std_ms": None if shadow.aligned_frames == 0 or not math.isfinite(shadow.lag_std_ms) else round(float(shadow.lag_std_ms), 1),
