@@ -19,7 +19,13 @@ import soundfile as sf
 from scipy.ndimage import gaussian_filter1d
 
 from app.voice_overrides import load_voice_overrides
+from app.youtube_meta import (
+    extract_youtube_video_id,
+    is_placeholder_youtube_title,
+    truncate_dropdown_title,
+)
 from core.gamaka import (
+    LEGACY_RAGA_SLUGS,
     GamakaSegmentationResult,
     MacroState,
     analyze_kampita,
@@ -82,19 +88,11 @@ def _format_short_ts(seconds: float) -> str:
 
 
 def _extract_youtube_id(url: str | None) -> str | None:
-    if not url:
-        return None
-    for marker in ("v=", "youtu.be/", "/embed/", "/shorts/"):
-        if marker in url:
-            tail = url.split(marker, 1)[1]
-            vid = tail.split("&", 1)[0].split("?", 1)[0].split("/", 1)[0]
-            if vid:
-                return vid
-    return None
+    return extract_youtube_video_id(url)
 
 
 def _build_clip_title(meta: dict[str, Any], clip_id: str) -> tuple[str, str]:
-    """Return ``(title, slice_label)`` for display in the workbench clip selector."""
+    """Return ``(full_title, slice_label)`` for display in the workbench clip selector."""
     source = meta.get("source") or {}
     url = source.get("url")
     wav = source.get("wav")
@@ -107,8 +105,11 @@ def _build_clip_title(meta: dict[str, Any], clip_id: str) -> tuple[str, str]:
         dur = float(source.get("duration_s") or 0.0)
         slice_label = f"00:00–{_format_short_ts(dur)}"
 
-    vid = _extract_youtube_id(url)
-    if vid and vid in _KNOWN_YOUTUBE_TITLES:
+    stored_yt_title = source.get("youtube_title")
+    vid = source.get("video_id") or _extract_youtube_id(url)
+    if stored_yt_title and not is_placeholder_youtube_title(stored_yt_title):
+        base_title = str(stored_yt_title).strip()
+    elif vid and vid in _KNOWN_YOUTUBE_TITLES:
         base_title = _KNOWN_YOUTUBE_TITLES[vid]
     elif vid:
         base_title = f"YouTube ({vid})"
@@ -152,7 +153,9 @@ def list_cached_clips(cache_dir: Path) -> list[dict[str, Any]]:
                 "clip_id": clip_id,
                 "title": title,
                 "slice_label": slice_label,
-                "display_label": f"[{slice_label}] {title}",
+                "display_label": f"[{slice_label}] {truncate_dropdown_title(title, 62)}",
+                "video_id": source.get("video_id") or _extract_youtube_id(source.get("url")),
+                "channel": source.get("channel"),
                 "url": source.get("url"),
                 "wav": source.get("wav"),
                 "start_s": source.get("start_s"),
@@ -777,6 +780,10 @@ def load_attributed_clip_contours(
 def resolve_clip_raga(meta: dict[str, Any], clip_id: str, requested_raga: str | None = None) -> str:
     """Resolve effective raga key from explicit request, metadata, or inferred clip title."""
     if requested_raga is not None and requested_raga.strip() != "":
+        raw_req = requested_raga.strip().lower()
+        # Preserve v0.2.1 legacy short slugs when explicitly requested by existing callers
+        if raw_req in LEGACY_RAGA_SLUGS:
+            return raw_req
         return normalize_raga_key(requested_raga)
     meta_raga = (meta.get("source") or {}).get("raga") or meta.get("raga")
     if meta_raga:

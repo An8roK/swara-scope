@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.5.2</span>
+          <span class="brand-badge">v0.5.3</span>
         </div>
       </div>
 
@@ -64,16 +64,26 @@
         </div>
       </div>
 
-      <div class="control-group">
-        <label class="field-label" for="ragaSelect">Raga Highlight</label>
-        <select id="ragaSelect" class="studio-select raga-select">
-          <option value="none">None (Chromatic)</option>
+      <div class="control-group raga-picker-group">
+        <label class="field-label" for="ragaSearchInput">Raga Highlight</label>
+        <div class="raga-picker" id="ragaPicker">
+          <input
+            id="ragaSearchInput"
+            type="text"
+            class="studio-input raga-search-input"
+            value="Shanmukhapriya"
+            placeholder="Search 130+ ragas…"
+            autocomplete="off"
+            role="combobox"
+            aria-expanded="false"
+            aria-controls="ragaPickerMenu"
+            aria-label="Search and select Carnatic raga"
+          />
+          <span class="raga-picker-caret" aria-hidden="true">▾</span>
+        </div>
+        <select id="ragaSelect" class="sr-only-select" aria-hidden="true" tabindex="-1">
+          <option value="chromatic">None (Chromatic)</option>
           <option value="shanmukhapriya" selected>Shanmukhapriya (S R2 G2 M2 P D1 N2)</option>
-          <option value="thodi">Thodi (S R1 G2 M1 P D1 N2)</option>
-          <option value="sankarabharanam">Sankarabharanam (S R2 G3 M1 P D2 N3)</option>
-          <option value="bhairavi">Bhairavi (S R2 G2 M1 P D1/D2 N2)</option>
-          <option value="kalyani">Kalyani (S R2 G3 M2 P D2 N3)</option>
-          <option value="mayamalavagowla">Mayamalavagowla (S R1 G3 M1 P D1 N3)</option>
         </select>
       </div>
 
@@ -663,13 +673,16 @@
     </section>
   </div>
 
+  <!-- Searchable Raga Picker Popover (top-level to avoid control-strip overflow clipping) -->
+  <div id="ragaPickerMenu" class="raga-picker-menu hidden" role="listbox" aria-label="Carnatic raga catalog"></div>
+
   <!-- + Analyze YouTube Clip Modal -->
   <div id="analyzeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="analyzeModalTitle">
     <div class="modal-card">
       <div class="modal-header">
         <div>
           <h2 id="analyzeModalTitle">Analyze YouTube Concert Clip</h2>
-          <p class="modal-subtitle">Clip-first local RTX 3060 pipeline (&lt; 5.5 GiB VRAM · never downloads full video)</p>
+          <p class="modal-subtitle">Clip-first local GPU / CPU pipeline (&lt; 5.5 GiB VRAM · never downloads full video)</p>
         </div>
         <button id="closeAnalyzeModalBtn" class="icon-close-btn" type="button" aria-label="Close modal">✕</button>
       </div>
@@ -719,13 +732,13 @@
           <div class="progress-track">
             <div id="jobProgressFill" class="progress-fill" style="width: 0%"></div>
           </div>
-          <div id="jobMessageText" class="job-msg">Waiting for RTX 3060 GPU lock…</div>
+          <div id="jobMessageText" class="job-msg">Waiting for local GPU / CPU lock…</div>
         </div>
       </div>
 
       <div class="modal-footer">
         <button id="cancelAnalyzeBtn" class="ghost-btn" type="button">Cancel</button>
-        <button id="startAnalyzeBtn" class="primary-btn" type="button">Run Local RTX 3060 Analysis</button>
+        <button id="startAnalyzeBtn" class="primary-btn" type="button">Run Local Analysis</button>
       </div>
     </div>
   </div>

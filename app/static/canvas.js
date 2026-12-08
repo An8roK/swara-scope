@@ -45,13 +45,35 @@ const SHRUTI_22_JI = [
 
 const RAGA_PRESETS = {
   none: null,
+  chromatic: null,
   shanmukhapriya: new Set([0, 200, 300, 600, 700, 800, 1000]),
   thodi: new Set([0, 100, 300, 500, 700, 800, 1000]),
+  hanumatodi: new Set([0, 100, 300, 500, 700, 800, 1000]),
   sankarabharanam: new Set([0, 200, 400, 500, 700, 900, 1100]),
+  dheerasankarabharanam: new Set([0, 200, 400, 500, 700, 900, 1100]),
   bhairavi: new Set([0, 200, 300, 500, 700, 800, 900, 1000]),
   kalyani: new Set([0, 200, 400, 600, 700, 900, 1100]),
+  mechakalyani: new Set([0, 200, 400, 600, 700, 900, 1100]),
   mayamalavagowla: new Set([0, 100, 400, 500, 700, 800, 1100]),
+  nalinakanthi: new Set([0, 200, 400, 500, 700, 1100]),
 };
+
+function registerRagaCatalogPresets(catalog) {
+  if (!catalog || !Array.isArray(catalog.ragas)) return;
+  for (const r of catalog.ragas) {
+    if (!r || !r.slug) continue;
+    const presetSet =
+      r.slug === "chromatic" || r.category === "chromatic"
+        ? null
+        : new Set(Object.values(r.rails || {}).map((v) => Math.round(Number(v)) % 1200));
+    RAGA_PRESETS[r.slug] = presetSet;
+    if (Array.isArray(r.aliases)) {
+      for (const alias of r.aliases) {
+        if (alias) RAGA_PRESETS[alias] = presetSet;
+      }
+    }
+  }
+}
 
 const TARA_LETTER_MAP = { S: "Ṡ", R: "Ṙ", G: "Ġ", M: "Ṁ", P: "Ṗ", D: "Ḋ", N: "Ṅ" };
 const MANDRA_LETTER_MAP = { S: "Ṣ", R: "Ṛ", G: "G̣", M: "Ṃ", P: "P̣", D: "Ḍ", N: "Ṇ" };

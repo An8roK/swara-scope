@@ -106,7 +106,10 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.5.2" in res.text
+    assert "v0.5.3" in res.text
+    assert "3060" not in res.text
+    assert "ragaSearchInput" in res.text
+    assert "ragaPickerMenu" in res.text
     assert "autoReattributeBtn" in res.text
     assert "flipVoiceBtn" in res.text
     assert "swaraCanvas" in res.text
@@ -717,6 +720,121 @@ def test_voice_override_and_auto_reattribute_endpoints(
     assert del_data["cleared"] == 1
     assert del_data["overrides"] == []
     assert del_data["vocal_voiced_pct"] == pytest.approx(base_voc_pct, abs=0.05)
+
+
+def test_ragas_catalog_endpoint_and_nalinakanthi_profile(
+    fixture_cache_and_client: tuple[Path, str, TestClient],
+) -> None:
+    _, clip_id, client = fixture_cache_and_client
+
+    res = client.get("/api/ragas")
+    assert res.status_code == 200
+    catalog = res.json()
+    json.dumps(catalog, allow_nan=False)
+    assert catalog["count"] >= 120
+    assert catalog["melakarta_count"] == 72
+    assert catalog["janya_count"] >= 55
+
+    slugs = {r["slug"]: r for r in catalog["ragas"]}
+    assert "nalinakanthi" in slugs
+    assert "shanmukhapriya" in slugs
+    assert slugs["nalinakanthi"]["rails"] == {
+        "S": 0.0,
+        "R2": 200.0,
+        "G3": 400.0,
+        "M1": 500.0,
+        "P": 700.0,
+        "N3": 1100.0,
+    }
+
+    # Verify /raga_profile works end-to-end with nalinakanthi (6 swaras)
+    rp = client.get(
+        f"/api/clips/{clip_id}/raga_profile",
+        params={"raga": "nalinakanthi", "voice": "vocal"},
+    )
+    assert rp.status_code == 200
+    rp_data = rp.json()
+    assert rp_data["raga"] == "nalinakanthi"
+    assert len(rp_data["swara_profiles"]) == 6
+
+
+def test_youtube_title_resolution_mocked_oembed_and_failure_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import urllib.error
+    import urllib.request
+
+    from app import youtube_meta
+    from app.analysis import list_cached_clips
+
+    class _FakeOEmbedResp:
+        def __init__(self, payload: dict[str, str]) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _FakeOEmbedResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    # 1. Mocked oEmbed success (yt-dlp returns None -> falls back to oEmbed)
+    monkeypatch.setattr(youtube_meta, "fetch_youtube_title_ytdlp", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=4.0: _FakeOEmbedResp(
+            {"title": "Manavyalakinchara - Nalinakanthi | Live Concert", "author_name": "Carnatic Archive"}
+        ),
+    )
+
+    resolved = youtube_meta.resolve_youtube_metadata("https://www.youtube.com/watch?v=zGrDSEDeCI0")
+    assert resolved["video_id"] == "zGrDSEDeCI0"
+    assert resolved["youtube_title"] == "Manavyalakinchara - Nalinakanthi | Live Concert"
+    assert resolved["channel"] == "Carnatic Archive"
+    assert resolved["title_source"] == "oembed"
+
+    # 2. Backfill updates metadata.json in place cleanly
+    run_dir = tmp_path / "abc123456789"
+    run_dir.mkdir(parents=True)
+    (run_dir / "pitch_curves.parquet").write_bytes(b"placeholder")
+    (run_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "source": {
+                    "url": "https://www.youtube.com/watch?v=zGrDSEDeCI0",
+                    "start_s": 27.0,
+                    "end_s": 64.0,
+                    "duration_s": 37.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bf = youtube_meta.backfill_cached_clip_titles(tmp_path)
+    assert len(bf) == 1
+    assert bf[0]["updated"] is True
+    assert bf[0]["before_title"] == "YouTube (zGrDSEDeCI0)"
+    assert bf[0]["after_title"] == "Manavyalakinchara - Nalinakanthi | Live Concert"
+
+    listed = list_cached_clips(tmp_path)
+    assert listed[0]["title"] == "Manavyalakinchara - Nalinakanthi | Live Concert"
+    assert listed[0]["channel"] == "Carnatic Archive"
+    assert listed[0]["display_label"].startswith("[00:27–01:04] Manavyalakinchara")
+
+    # 3. Mocked network timeout / failure degrades gracefully without raising
+    def _raise_timeout(*args: object, **kwargs: object) -> None:
+        raise urllib.error.URLError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_timeout)
+    failed = youtube_meta.resolve_youtube_metadata("https://www.youtube.com/watch?v=5yZEsJDJ9yc")
+    assert failed["video_id"] == "5yZEsJDJ9yc"
+    assert failed["youtube_title"] is None
+    assert failed["channel"] is None
+    assert failed["title_source"] is None
 
 
 def test_real_cached_slices_if_present() -> None:

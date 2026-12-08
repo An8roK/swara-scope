@@ -9,7 +9,7 @@ Stage 3: Tonic-locked harmonic comb attenuation suppresses the stationary tanpur
 
 Between every GPU stage, separator instances are explicitly deleted and CUDA
 caches are purged via ``gc.collect(); torch.cuda.empty_cache()`` so peak VRAM
-stays strictly below 5.5 GB on an RTX 3060 Laptop GPU (6 GB VRAM).
+stays strictly below 5.5 GB on 6 GB consumer GPUs (or runs cleanly on CPU).
 """
 
 from __future__ import annotations

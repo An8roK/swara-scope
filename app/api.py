@@ -1,8 +1,8 @@
-"""FastAPI routes for the SwaraScope v0.1 Interactive Visual Workbench.
+"""FastAPI routes for the SwaraScope Interactive Visual Workbench.
 
 Provides cached clip listing, full/downsampled pitch & KDE analysis with live
 shruti nudging, HTTP 206 Range-capable stem audio streaming, interactive phrase
-microscope diagnostics, and single-concurrency RTX 3060 background analysis jobs.
+microscope diagnostics, and single-concurrency local GPU / CPU analysis jobs.
 """
 
 from __future__ import annotations
@@ -44,12 +44,17 @@ from app.voice_overrides import (
     append_voice_override,
     clear_voice_overrides,
 )
+from app.youtube_meta import (
+    backfill_cached_clip_titles,
+    resolve_youtube_metadata,
+)
 from core import __version__ as CORE_VERSION
 from core.cache import CacheStore, compute_file_sha256, compute_run_key
 from core.gamaka import (
     analyze_kampita,
     compute_pitch_kinematics,
     compute_shadowing_lag,
+    export_raga_catalog,
     export_taxonomy,
 )
 from core.ingest import download_youtube_clip, load_wav, parse_timestamp_to_seconds
@@ -246,7 +251,7 @@ def create_api_router(
         else (Path(__file__).resolve().parents[1] / "data" / "voice_overrides.jsonl")
     )
 
-    # Enforce strictly single-concurrency GPU execution so RTX 3060 VRAM stays < 5.5 GiB
+    # Enforce strictly single-concurrency local GPU / CPU execution so peak VRAM stays < 5.5 GiB
     gpu_lock = asyncio.Lock()
     jobs: dict[str, dict[str, Any]] = {}
 
@@ -254,10 +259,25 @@ def create_api_router(
     async def get_taxonomy() -> dict[str, Any]:
         return export_taxonomy()
 
+    @router.get("/ragas")
+    async def get_ragas() -> dict[str, Any]:
+        return export_raga_catalog()
+
     @router.get("/clips")
     async def get_clips() -> dict[str, Any]:
         clips = list_cached_clips(resolved_cache)
         return {"clips": clips, "count": len(clips)}
+
+    @router.post("/clips/refresh_titles")
+    async def post_refresh_clip_titles(force: bool = Query(default=False)) -> dict[str, Any]:
+        results = await asyncio.to_thread(
+            backfill_cached_clip_titles,
+            resolved_cache,
+            force=force,
+        )
+        updated = sum(1 for r in results if r.get("updated"))
+        clips = list_cached_clips(resolved_cache)
+        return {"updated": updated, "results": results, "clips": clips, "count": len(clips)}
 
     @router.get("/clips/{clip_id}/analysis")
     async def get_clip_analysis(
@@ -553,6 +573,7 @@ def create_api_router(
             end_s = parse_timestamp_to_seconds(req.end)
             mix_wav = work_path / "mix.wav"
             download_youtube_clip(req.url, start_s, end_s, mix_wav, sample_rate=44100, channels=2)
+            yt_meta = resolve_youtube_metadata(req.url, prefer_ytdlp=True, timeout_s=5.0)
             mix_clip = load_wav(mix_wav)
             mix_sha256 = compute_file_sha256(mix_wav)
 
@@ -652,6 +673,9 @@ def create_api_router(
                 "created_utc": datetime.now(timezone.utc).isoformat(),
                 "source": {
                     "url": req.url,
+                    "video_id": yt_meta.get("video_id"),
+                    "youtube_title": yt_meta.get("youtube_title"),
+                    "channel": yt_meta.get("channel"),
                     "wav": None,
                     "start_s": start_s,
                     "end_s": end_s,
@@ -727,14 +751,14 @@ def create_api_router(
         if end_s <= start_s:
             raise HTTPException(status_code=422, detail="Clip end timestamp must be greater than start.")
         if (end_s - start_s) > 300.0:
-            raise HTTPException(status_code=422, detail="Clip duration exceeds 300s safety limit for local GPU.")
+            raise HTTPException(status_code=422, detail="Clip duration exceeds 300s safety limit for local analysis.")
 
         job_id = uuid.uuid4().hex[:12]
         jobs[job_id] = {
             "job_id": job_id,
             "status": "queued",
             "stage": "queued",
-            "message": "Waiting for RTX 3060 GPU lock…",
+            "message": "Waiting for local GPU / CPU lock…",
             "progress_pct": 0,
             "elapsed_s": 0.0,
             "clip_id": None,

@@ -1,6 +1,6 @@
 # SwaraScope
 
-**SwaraScope** (`v0.1`) is a headless, dual-voice microtonal pitch and *gamaka* analysis engine for Carnatic music, tuned for local consumer GPUs (NVIDIA RTX 3060 Laptop GPU — 6 GB VRAM / 16 GB RAM).
+**SwaraScope** is a headless, dual-voice microtonal pitch and *gamaka* analysis engine for Carnatic music, tuned for local consumer GPUs (6 GB VRAM / 16 GB RAM) with CPU fallback.
 
 - **Repository:** [github.com/An8roK/swara-scope](https://github.com/An8roK/swara-scope)
 - **Scope (`v0.1`):** UI-agnostic DSP/ML core (`core/`), FastAPI + Dark Oscilloscope Interactive Workbench (`app/`), synthetic ground-truth verification, and end-to-end GPU smoke benchmarking.
@@ -28,7 +28,7 @@ swara-scope/
     └── test_app_api.py
 ```
 
-### RTX 3060 VRAM Guardrails (< 5.5 GB Peak)
+### Local GPU VRAM Guardrails (< 5.5 GB Peak)
 
 1. **Stage 1 (Vocal vs. Instrumental):** `model_bs_roformer_ep_317_sdr_12.9755.ckpt` via `audio-separator` in FP16 autocast with `batch_size=1`, followed by explicit `del` + `gc.collect()` + `torch.cuda.empty_cache()`.
 2. **Stage 2 (Percussion Removal):** Sequential Demucs v4 (`htdemucs.yaml`) on the Instrumental stem to strip mridangam/ghatam percussion, followed by explicit model release and cache purge.

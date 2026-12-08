@@ -423,6 +423,11 @@ class SwaraScopeWorkbench {
     this.detectedTonicHz = 138.77;
     this.effectiveTonicHz = 138.77;
     this.activeRaga = "shanmukhapriya";
+    this.ragaCatalog = null;
+    this.ragaIndex = new Map(); // slug -> raga object
+    this._ragaPickerOpen = false;
+    this._ragaPickerFiltered = [];
+    this._ragaPickerHighlightIdx = 0;
     this.autoReattribute = true;
     this.activeLoop = null; // { start, end }
     this.treatiseLens = "unified"; // "unified" | "ratnakara" | "dasavidha" | "ssp"
@@ -563,6 +568,8 @@ class SwaraScopeWorkbench {
       annoFeedbackText: document.getElementById("annoFeedbackText"),
       annoCounterPill: document.getElementById("annoCounterPill"),
       ragaSelect: document.getElementById("ragaSelect"),
+      ragaSearchInput: document.getElementById("ragaSearchInput"),
+      ragaPickerMenu: document.getElementById("ragaPickerMenu"),
       kdeDirBar: document.getElementById("kdeDirBar"),
       ragaDrawerToggleBtn: document.getElementById("ragaDrawerToggleBtn"),
       ragaDrawerChevron: document.getElementById("ragaDrawerChevron"),
@@ -657,6 +664,10 @@ class SwaraScopeWorkbench {
   _wireControls() {
     this.el.clipSelect.addEventListener("change", (e) => {
       const clipId = e.target.value;
+      const meta = this.clips.find((c) => c.clip_id === clipId);
+      if (meta) {
+        this.el.clipSelect.title = meta.channel ? `${meta.title} — ${meta.channel}` : meta.title;
+      }
       if (clipId) this.loadClip(clipId);
     });
 
@@ -877,17 +888,63 @@ class SwaraScopeWorkbench {
       });
     });
 
-    // Raga highlight selector — triggers live raga-aware re-segmentation (< 60 ms warm)
+    // Raga highlight selector — searchable picker + hidden select sync (< 60 ms warm)
     this.el.ragaSelect.addEventListener("change", (e) => {
-      const ragaVal = e.target.value;
-      this.activeRaga = ragaVal === "none" ? "chromatic" : ragaVal;
-      this.swaraView.ragaKey = ragaVal;
-      this.swaraView.render();
-      this.kdeView.render();
-      if (this.activeClipId) {
-        this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
-      }
+      this._selectRagaSlug(e.target.value, true);
     });
+    if (this.el.ragaSearchInput && this.el.ragaPickerMenu) {
+      this.el.ragaSearchInput.addEventListener("focus", () => {
+        this.el.ragaSearchInput.select();
+        this._openRagaPicker("");
+      });
+      this.el.ragaSearchInput.addEventListener("click", () => {
+        if (!this._ragaPickerOpen) this._openRagaPicker("");
+      });
+      this.el.ragaSearchInput.addEventListener("input", (e) => {
+        this._openRagaPicker(e.target.value);
+      });
+      this.el.ragaSearchInput.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (!this._ragaPickerOpen) this._openRagaPicker(this.el.ragaSearchInput.value);
+          else if (this._ragaPickerFiltered.length > 0) {
+            this._ragaPickerHighlightIdx = (this._ragaPickerHighlightIdx + 1) % this._ragaPickerFiltered.length;
+            this._updateRagaPickerHighlight();
+          }
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (this._ragaPickerOpen && this._ragaPickerFiltered.length > 0) {
+            this._ragaPickerHighlightIdx =
+              (this._ragaPickerHighlightIdx - 1 + this._ragaPickerFiltered.length) % this._ragaPickerFiltered.length;
+            this._updateRagaPickerHighlight();
+          }
+        } else if (e.key === "Enter") {
+          if (this._ragaPickerOpen && this._ragaPickerFiltered.length > 0) {
+            e.preventDefault();
+            const chosen = this._ragaPickerFiltered[this._ragaPickerHighlightIdx] || this._ragaPickerFiltered[0];
+            if (chosen) this._selectRagaSlug(chosen.slug, true);
+            this._closeRagaPicker();
+            this.el.ragaSearchInput.blur();
+          }
+        } else if (e.key === "Escape") {
+          this._closeRagaPicker();
+          this._syncRagaPickerDisplay();
+          this.el.ragaSearchInput.blur();
+        }
+      });
+      document.addEventListener("mousedown", (e) => {
+        if (!this._ragaPickerOpen) return;
+        const inInput = this.el.ragaSearchInput.contains(e.target);
+        const inMenu = this.el.ragaPickerMenu.contains(e.target);
+        if (!inInput && !inMenu) {
+          this._closeRagaPicker();
+          this._syncRagaPickerDisplay();
+        }
+      });
+      window.addEventListener("resize", () => {
+        if (this._ragaPickerOpen) this._positionRagaPickerMenu();
+      });
+    }
 
     // Inline Active-Learning Annotation Bar actions
     this.el.annoConfirmBtn.addEventListener("click", () => this._submitAnnotation("confirmed"));
@@ -1114,7 +1171,7 @@ class SwaraScopeWorkbench {
     this.el.jobProgressBox.classList.remove("hidden");
     this.el.jobStageText.textContent = "Submitting…";
     this.el.jobProgressFill.style.width = "4%";
-    this.el.jobMessageText.textContent = "Acquiring local RTX 3060 GPU lock…";
+    this.el.jobMessageText.textContent = "Acquiring local GPU / CPU lock…";
 
     try {
       const res = await fetch("/api/analyze", {
@@ -1166,8 +1223,194 @@ class SwaraScopeWorkbench {
   }
 
   async bootstrap() {
-    await this.refreshAnnotationSummary();
+    await Promise.all([
+      this.loadRagaCatalog(),
+      this.refreshAnnotationSummary(),
+    ]);
     await this.refreshClips();
+  }
+
+  async loadRagaCatalog() {
+    try {
+      const res = await fetch("/api/ragas");
+      if (!res.ok) return;
+      const catalog = await res.json();
+      this.ragaCatalog = catalog;
+      this.ragaIndex.clear();
+      if (typeof registerRagaCatalogPresets === "function") {
+        registerRagaCatalogPresets(catalog);
+      }
+
+      const sel = this.el.ragaSelect;
+      if (sel) sel.innerHTML = "";
+      for (const r of catalog.ragas || []) {
+        this.ragaIndex.set(r.slug, r);
+        for (const al of r.aliases || []) {
+          if (al && !this.ragaIndex.has(al)) this.ragaIndex.set(al, r);
+        }
+        if (sel) {
+          const opt = document.createElement("option");
+          opt.value = r.slug;
+          opt.textContent = `${r.display_name} (${r.swara_summary})`;
+          sel.appendChild(opt);
+        }
+      }
+      this._syncRagaPickerDisplay();
+    } catch (_) {
+      // Fall back gracefully to built-in presets if /api/ragas is temporarily unavailable
+    }
+  }
+
+  _syncRagaPickerDisplay() {
+    const key = this.activeRaga || "chromatic";
+    const info = this.ragaIndex.get(key) || null;
+    if (this.el.ragaSelect) {
+      const val = info ? info.slug : key;
+      this.el.ragaSelect.value = val;
+    }
+    if (this.el.ragaSearchInput) {
+      if (info) {
+        this.el.ragaSearchInput.value = info.display_name;
+        this.el.ragaSearchInput.title = `${info.display_name} — ${info.swara_summary}\nAro: ${info.arohanam}\nAva: ${info.avarohanam}`;
+      } else {
+        this.el.ragaSearchInput.value = key === "chromatic" || key === "none" ? "None (Chromatic)" : key;
+        this.el.ragaSearchInput.title = "";
+      }
+    }
+  }
+
+  _selectRagaSlug(slug, triggerReload = true) {
+    const norm = (!slug || slug === "none") ? "chromatic" : slug;
+    const info = this.ragaIndex.get(norm);
+    const canonical = info ? info.slug : norm;
+    this.activeRaga = canonical;
+    this.swaraView.ragaKey = canonical === "chromatic" ? "none" : canonical;
+    this._syncRagaPickerDisplay();
+    this.swaraView.render();
+    this.kdeView.render();
+    if (triggerReload && this.activeClipId) {
+      this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
+    }
+  }
+
+  _positionRagaPickerMenu() {
+    if (!this.el.ragaSearchInput || !this.el.ragaPickerMenu) return;
+    const rect = this.el.ragaSearchInput.getBoundingClientRect();
+    const menuW = 340;
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 8));
+    const top = Math.min(rect.bottom + 4, window.innerHeight - 160);
+    this.el.ragaPickerMenu.style.left = `${left}px`;
+    this.el.ragaPickerMenu.style.top = `${top}px`;
+  }
+
+  _openRagaPicker(queryStr = "") {
+    if (!this.el.ragaPickerMenu) return;
+    const q = String(queryStr || "").trim().toLowerCase();
+    const qClean = q.replace(/[^a-z0-9]+/g, "");
+    const menu = this.el.ragaPickerMenu;
+    menu.innerHTML = "";
+    this._ragaPickerFiltered = [];
+    this._ragaPickerHighlightIdx = 0;
+
+    const groups = (this.ragaCatalog && Array.isArray(this.ragaCatalog.groups))
+      ? this.ragaCatalog.groups
+      : [];
+
+    const matchesQuery = (r) => {
+      if (!q) return true;
+      const nameLow = (r.display_name || "").toLowerCase();
+      const slugLow = (r.slug || "").toLowerCase();
+      const swarasLow = (r.swara_summary || "").toLowerCase();
+      const numStr = r.melakarta_num ? `m${r.melakarta_num} #${r.melakarta_num} ${r.melakarta_num}` : "";
+      if (nameLow.includes(q) || slugLow.includes(q) || swarasLow.includes(q) || numStr.includes(q)) {
+        return true;
+      }
+      if (qClean && nameLow.replace(/[^a-z0-9]+/g, "").includes(qClean)) return true;
+      for (const al of r.aliases || []) {
+        if (al.toLowerCase().includes(q) || (qClean && al.toLowerCase().replace(/[^a-z0-9]+/g, "").includes(qClean))) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const seenInSearch = new Set();
+    let flatIdx = 0;
+    for (const grp of groups) {
+      const items = (grp.ragas || []).filter((r) => {
+        if (!matchesQuery(r)) return false;
+        // Deduplicate across Popular + Melakarta/Janya when user is actively filtering
+        if (q) {
+          if (seenInSearch.has(r.slug)) return false;
+          seenInSearch.add(r.slug);
+        }
+        return true;
+      });
+      if (!items.length) continue;
+
+      const hdr = document.createElement("div");
+      hdr.className = "raga-group-header";
+      hdr.textContent = `${grp.label} (${items.length})`;
+      menu.appendChild(hdr);
+
+      for (const r of items) {
+        const idx = flatIdx++;
+        this._ragaPickerFiltered.push(r);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.role = "option";
+        btn.dataset.ragaIdx = String(idx);
+        const isSelected = r.slug === this.activeRaga;
+        btn.className = "raga-option-item" + (isSelected ? " selected" : "") + (idx === 0 ? " highlighted" : "");
+        btn.title = `${r.display_name}\nAro: ${r.arohanam}\nAva: ${r.avarohanam}`;
+        const badge = r.melakarta_num
+          ? `<span class="raga-opt-num">${r.category === "melakarta" ? `M${r.melakarta_num}` : `J·M${r.melakarta_num}`}</span>`
+          : "";
+        btn.innerHTML =
+          `<span class="raga-opt-left"><span class="raga-opt-name">${r.display_name}</span>${badge}</span>` +
+          `<span class="raga-opt-swaras">${r.swara_summary}</span>`;
+        btn.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          this._selectRagaSlug(r.slug, true);
+          this._closeRagaPicker();
+          if (this.el.ragaSearchInput) this.el.ragaSearchInput.blur();
+        });
+        menu.appendChild(btn);
+      }
+    }
+
+    if (this._ragaPickerFiltered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "raga-picker-empty";
+      empty.textContent = `No ragas matching "${queryStr}"`;
+      menu.appendChild(empty);
+    }
+
+    this._positionRagaPickerMenu();
+    menu.classList.remove("hidden");
+    this._ragaPickerOpen = true;
+    if (this.el.ragaSearchInput) {
+      this.el.ragaSearchInput.setAttribute("aria-expanded", "true");
+    }
+  }
+
+  _updateRagaPickerHighlight() {
+    if (!this.el.ragaPickerMenu) return;
+    const items = this.el.ragaPickerMenu.querySelectorAll(".raga-option-item");
+    items.forEach((el) => {
+      const active = Number(el.dataset.ragaIdx) === this._ragaPickerHighlightIdx;
+      el.classList.toggle("highlighted", active);
+      if (active) el.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  _closeRagaPicker() {
+    if (!this.el.ragaPickerMenu) return;
+    this.el.ragaPickerMenu.classList.add("hidden");
+    this._ragaPickerOpen = false;
+    if (this.el.ragaSearchInput) {
+      this.el.ragaSearchInput.setAttribute("aria-expanded", "false");
+    }
   }
 
   _spanKey(clipId, voice, startS, endS) {
@@ -1302,11 +1545,18 @@ class SwaraScopeWorkbench {
         const opt = document.createElement("option");
         opt.value = clip.clip_id;
         opt.textContent = clip.display_label;
+        opt.title = clip.channel ? `${clip.title} — ${clip.channel}` : clip.title;
         this.el.clipSelect.appendChild(opt);
       }
 
       const targetId = selectClipId || this.activeClipId || this.clips[0].clip_id;
       this.el.clipSelect.value = targetId;
+      const activeClipMeta = this.clips.find((c) => c.clip_id === targetId);
+      if (activeClipMeta) {
+        this.el.clipSelect.title = activeClipMeta.channel
+          ? `${activeClipMeta.title} — ${activeClipMeta.channel}`
+          : activeClipMeta.title;
+      }
       await this.loadClip(targetId);
     } catch (err) {
       this.el.statusOverlay.textContent = `Failed to load cached clips: ${err}`;
@@ -1345,12 +1595,14 @@ class SwaraScopeWorkbench {
       this.el.violinCovLabel.textContent = `${analysis.violin.voiced_pct.toFixed(0)}%`;
       this.el.durationLabel.textContent = fmtClock(analysis.duration_s);
 
-      // Sync Raga Highlight dropdown with clip's active raga on initial load
+      // Sync searchable Raga Highlight picker with clip's active raga on initial load
       if (!preserveViewport) {
         const uiRaga = this.activeRaga === "chromatic" ? "none" : this.activeRaga;
-        this.el.ragaSelect.value = uiRaga;
         this.swaraView.ragaKey = uiRaga;
+        this._syncRagaPickerDisplay();
         await this.refreshClipAnnotations(clipId);
+      } else {
+        this._syncRagaPickerDisplay();
       }
 
       this.swaraView.setData(analysis, preserveViewport);

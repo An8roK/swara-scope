@@ -1,6 +1,6 @@
 """GPU VRAM guardrails and explicit memory reclamation helpers for SwaraScope.
 
-Designed for 6 GB VRAM GPUs (e.g. NVIDIA RTX 3060 Laptop GPU) where peak
+Designed for 6 GB VRAM local GPUs / CPU fallback where peak
 allocated VRAM must stay strictly below 5.5 GB across sequential ML stages.
 """
 
