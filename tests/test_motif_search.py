@@ -164,3 +164,87 @@ def test_invalid_short_or_unvoiced_query_raises_value_error() -> None:
             query_t_end=2.5,
             hop_ms=hop_ms,
         )
+
+
+def test_stall_dilution_cannot_match_flat_target_to_wide_phrase() -> None:
+    """Flat 300c distractor must score ~350c (not diluted below 160c), while true 1.4x copy is #1."""
+    from core.motif_search import _subsequence_dtw_open
+
+    hop_ms = 10.0
+    n_total = 2600  # 26.0 s
+    # Continuous voiced baseline at 300c so the 6 s flat distractor [5..11s] is pure flat 300c
+    vocal = np.full(n_total, 300.0, dtype=np.float64)
+
+    # 1.60 s query: first half at 300c, second half at 1000c (700c span) at [1.00s..2.60s]
+    q_phrase = np.concatenate([np.full(80, 300.0), np.full(80, 1000.0)])
+    vocal[100:260] = q_phrase
+
+    # True 1.4x-stretched copy (2.24 s = 224 frames) at [16.00s..18.24s]
+    stretched = np.concatenate([np.full(112, 300.0), np.full(112, 1000.0)])
+    vocal[1600:1824] = stretched
+
+    # Verify raw score profile inside the 6s flat 300c distractor [5.0s..11.0s] stays ~350c (zero dilution)
+    q_ds = q_phrase[::2]
+    v_ds = vocal[::2]
+    score_0, _ = _subsequence_dtw_open(q_ds, v_ds, octave_shift=0)
+    flat_scores = score_0[250:550]  # [5.0s..11.0s] at 20 ms hop
+    assert float(np.min(flat_scores)) == pytest.approx(350.0, abs=10.0)
+
+    res = search_motifs(
+        vocal,
+        {"vocal": vocal},
+        query_t_start=1.0,
+        query_t_end=2.6,
+        query_voice="vocal",
+        hop_ms=hop_ms,
+        top_k=5,
+        max_mae_cents=160.0,
+        octave_invariant=True,
+    )
+
+    assert len(res.matches) >= 1
+    # Flat 300c distractor [5.0s..11.0s] must NEVER appear below max_mae_cents=160c
+    for m in res.matches:
+        overlap_flat = max(0.0, min(m.t_end, 11.0) - max(m.t_start, 5.0))
+        assert overlap_flat == 0.0, f"Flat distractor leaked via stall dilution: {m}"
+
+    top = res.matches[0]
+    assert top.rank == 1
+    assert 15.8 <= top.t_start < top.t_end <= 18.45
+    assert top.dtw_mae_cents < 15.0
+    _assert_finite_json(res.to_dict())
+
+
+def test_constant_offset_score_invariant_across_tempo_warp() -> None:
+    """1.5x-stretched melody shifted by uniform +30.0c scores ~30.0c (zero tempo bias)."""
+    hop_ms = 10.0
+    n_total = 1600  # 16.0 s
+    vocal = np.full(n_total, np.nan, dtype=np.float64)
+
+    # 1.60 s stepwise 4-swara melody [1.00s..2.60s] (S -> G2 -> P -> R2)
+    orig = np.concatenate([np.full(40, 0.0), np.full(40, 300.0), np.full(40, 700.0), np.full(40, 200.0)])
+    vocal[100:260] = orig
+
+    # 1.5x-stretched (2.40 s = 240 frames) copy shifted by uniform +30.0c at [8.00s..10.40s]
+    warped = np.concatenate([np.full(60, 30.0), np.full(60, 330.0), np.full(60, 730.0), np.full(60, 230.0)])
+    vocal[800:1040] = warped
+
+    res = search_motifs(
+        vocal,
+        {"vocal": vocal},
+        query_t_start=1.0,
+        query_t_end=2.6,
+        query_voice="vocal",
+        hop_ms=hop_ms,
+        top_k=5,
+        max_mae_cents=160.0,
+        octave_invariant=False,
+    )
+
+    assert len(res.matches) >= 1
+    top = res.matches[0]
+    assert 7.7 <= top.t_start <= 8.3
+    assert 10.1 <= top.t_end <= 10.6
+    assert top.dtw_mae_cents == pytest.approx(30.0, abs=3.0)
+    _assert_finite_json(res.to_dict())
+

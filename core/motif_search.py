@@ -1,11 +1,13 @@
-"""Subsequence DTW Motif Search & Sangati Evolution Engine for SwaraScope v0.4.0.
+"""Subsequence DTW Motif Search & Sangati Evolution Engine for SwaraScope.
 
 Pure headless DSP/DP module (stdlib + numpy + scipy only) implementing:
 1. Query validation (>= 0.35 s, >= 40% voiced), short internal gap interpolation
    (<= 60 ms), and ~20 ms effective hop downsampling.
-2. Octave-invariant open-start, open-end Subsequence DTW using an exact
-   algebraic prefix-minimum horizontal pass (100% vectorized per query row in
-   NumPy so 60 s dual-voice searches complete in tens of milliseconds).
+2. Octave-invariant open-start, open-end Subsequence DTW using Müller's
+   slope-constrained ``{(1,1), (2,1), (1,2)}`` step set with query-frame-weighted
+   costs normalized by query length ``M`` (100% vectorized per row in NumPy,
+   strictly bounding local tempo warp to ``[0.5x, 2.0x]`` and eliminating
+   horizontal stall dilution on held swaras).
 3. Backtracking, realistic Carnatic tempo-warp duration guard (0.45x..2.2x),
    same-voice self-overlap exclusion, and greedy per-voice NMS.
 4. Full-resolution Sangati evolution telemetry (pitch span, delta span, mean
@@ -238,13 +240,17 @@ def _subsequence_dtw_open(
     *,
     octave_shift: int,
     unvoiced_penalty: float = DEFAULT_UNVOICED_PENALTY_CENTS,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact vectorized open-start Subsequence DTW with transitions (i-1,j-1), (i-1,j), (i,j-1).
+) -> tuple[np.ndarray, np.ndarray]:
+    """Query-normalized slope-constrained ``{(1,1), (2,1), (1,2)}`` Subsequence DTW.
 
-    Uses an algebraic prefix-minimum pass to solve the horizontal `(i, j-1)`
-    dependency in O(N) vectorized NumPy operations per query row while tracking
-    exact accumulated cost ``D``, path length ``L``, and backtrack codes
-    ``bt`` (``-1`` start, ``0`` diag, ``1`` up, ``2`` left).
+    Each step adds exactly one query-frame unit of weight per row advanced:
+    - ``1`` = ``(1, 1)``: ``D[i-1, j-1] + C[i, j]``
+    - ``2`` = ``(2, 1)``: ``D[i-2, j-1] + C[i-1, j] + C[i, j]``
+    - ``3`` = ``(1, 2)``: ``D[i-1, j-2] + 0.5 * (C[i, j-1] + C[i, j])``
+
+    Dividing ``D[M-1, j]`` by ``M`` yields exact tempo-invariant cent MAE where
+    local tempo warp is strictly bounded to ``[0.5x, 2.0x]`` and held-swara
+    stalling cannot dilute melodic mismatches.
     """
     m = int(query.size)
     n = int(target.size)
@@ -261,82 +267,73 @@ def _subsequence_dtw_open(
     abs_diff = np.abs(q_safe[:, None] - t_safe[None, :])
     cost_mat = np.where(both_ok, abs_diff, np.where(one_ok, float(unvoiced_penalty), 0.0))
 
-    bt = np.full((m, n), -1, dtype=np.int8)
-    prev_d = cost_mat[0].copy()
-    prev_l = np.ones(n, dtype=np.int32)
-    j_arange = np.arange(n, dtype=np.int32)
+    dp = np.full((m, n), np.inf, dtype=np.float64)
+    bt = np.zeros((m, n), dtype=np.int8)  # 0=start, 1=(1,1), 2=(2,1), 3=(1,2)
 
-    for i in range(1, m):
-        c_row = cost_mat[i]
+    # Row i = 0: open start at any target frame j
+    dp[0, :] = cost_mat[0, :]
+    bt[0, :] = 0
 
-        # Step 1: Vectorized best of Diagonal (i-1, j-1) vs Up (i-1, j)
-        base_d = np.empty(n, dtype=np.float64)
-        base_l = np.empty(n, dtype=np.int32)
-        base_bt = np.empty(n, dtype=np.int8)
+    # Row i = 1: steps (1,1) for j >= 1 and (1,2) for j >= 2
+    if m >= 2:
+        c1 = cost_mat[1]
+        if n >= 2:
+            cand1 = dp[0, :-1] + c1[1:]
+            dp[1, 1:] = cand1
+            bt[1, 1:] = np.where(np.isfinite(cand1), 1, 0)
+        if n >= 3:
+            cand3 = dp[0, :-2] + 0.5 * (c1[1:-1] + c1[2:])
+            use3 = cand3 < dp[1, 2:]
+            dp[1, 2:] = np.where(use3, cand3, dp[1, 2:])
+            bt[1, 2:] = np.where(use3, 3, bt[1, 2:])
 
-        # Column j = 0 can only come from Up (i-1, 0)
-        base_d[0] = prev_d[0] + c_row[0]
-        base_l[0] = prev_l[0] + 1
-        base_bt[0] = 1
+    # Rows i = 2 .. M - 1: fully vectorized across j (no intra-row dependency)
+    for i in range(2, m):
+        ci = cost_mat[i]
+        ci_prev = cost_mat[i - 1]
+        d_prev1 = dp[i - 1]
+        d_prev2 = dp[i - 2]
 
-        if n > 1:
-            diag_prev = prev_d[:-1]
-            up_prev = prev_d[1:]
-            use_diag = diag_prev <= up_prev
-            base_d[1:] = np.where(use_diag, diag_prev, up_prev) + c_row[1:]
-            base_l[1:] = np.where(use_diag, prev_l[:-1], prev_l[1:]) + 1
-            base_bt[1:] = np.where(use_diag, 0, 1)
+        if n >= 2:
+            cand1 = d_prev1[:-1] + ci[1:]
+            cand2 = d_prev2[:-1] + ci_prev[1:] + ci[1:]
+            use2 = cand2 < cand1
+            best_d = np.where(use2, cand2, cand1)
+            best_b = np.where(use2, 2, 1)
+            dp[i, 1:] = best_d
+            bt[i, 1:] = np.where(np.isfinite(best_d), best_b, 0)
 
-        # Step 2: Exact horizontal (i, j-1) recurrence via prefix minimum:
-        # D[i, j] = min_{s <= j} (base_d[s] + P[j] - P[s]) = P[j] + min_{s <= j} (base_d[s] - P[s])
-        prefix_c = np.cumsum(c_row)
-        a = base_d - prefix_c
-        acc_min = np.minimum.accumulate(a)
+        if n >= 3:
+            cand3 = d_prev1[:-2] + 0.5 * (ci[1:-1] + ci[2:])
+            use3 = cand3 < dp[i, 2:]
+            dp[i, 2:] = np.where(use3, cand3, dp[i, 2:])
+            bt[i, 2:] = np.where(use3, 3, bt[i, 2:])
 
-        is_base = np.empty(n, dtype=bool)
-        is_base[0] = True
-        if n > 1:
-            # Prefer non-horizontal (diag/up) on exact tie to keep path concise
-            is_base[1:] = a[1:] <= acc_min[:-1]
-
-        cur_d = acc_min + prefix_c
-        anchor_idx = np.maximum.accumulate(np.where(is_base, j_arange, 0))
-        cur_l = base_l[anchor_idx] + (j_arange - anchor_idx)
-        bt[i] = np.where(is_base, base_bt, 2)
-
-        prev_d = cur_d
-        prev_l = cur_l
-
-    score = prev_d / np.maximum(prev_l, 1)
-    return score, bt, cost_mat
+    score = dp[m - 1, :] / float(m)
+    return score, bt
 
 
 def _backtrack_subsequence(
     bt: np.ndarray,
-    cost_mat: np.ndarray,
     end_j: int,
-) -> tuple[int, float]:
-    """Backtrack from ``(M-1, end_j)`` to row ``0`` returning ``(start_j, exact_mae)``."""
+) -> int:
+    """Backtrack slope-constrained path from ``(M-1, end_j)`` to row ``0`` returning ``start_j``."""
     i = int(bt.shape[0] - 1)
     j = int(end_j)
-    total_cost = float(cost_mat[i, j])
-    path_len = 1
-
     while i > 0:
-        move = int(bt[i, j])
-        if move == 0:  # diagonal (i-1, j-1)
+        code = int(bt[i, j])
+        if code == 1:  # (1, 1)
             i -= 1
             j -= 1
-        elif move == 1:  # up (i-1, j)
-            i -= 1
-        elif move == 2:  # left (i, j-1)
+        elif code == 2:  # (2, 1)
+            i -= 2
             j -= 1
+        elif code == 3:  # (1, 2)
+            i -= 1
+            j -= 2
         else:
             break
-        total_cost += float(cost_mat[i, j])
-        path_len += 1
-
-    return j, total_cost / float(max(1, path_len))
+    return j
 
 
 def search_motifs(
@@ -454,19 +451,21 @@ def search_motifs(
         n_ds = int(t_ds.size)
 
         for k_oct in candidate_octaves:
-            score, bt, cost_mat = _subsequence_dtw_open(
+            score, bt = _subsequence_dtw_open(
                 q_ds,
                 t_ds,
                 octave_shift=k_oct,
                 unvoiced_penalty=unvoiced_penalty_cents,
             )
 
-            # Local minima of end-frame score profile below max_mae_cents + boundary check
-            min_idxs_list: list[int] = list(find_peaks(-score)[0].tolist())
+            # Local minima of end-frame score profile below max_mae_cents + boundary check.
+            # Replace +inf (unreachable short prefix) with a large finite sentinel for find_peaks.
+            safe_score = np.where(np.isfinite(score), score, 1e12)
+            min_idxs_list: list[int] = list(find_peaks(-safe_score)[0].tolist())
             if n_ds >= 2:
-                if score[0] < score[1]:
+                if safe_score[0] < safe_score[1]:
                     min_idxs_list.append(0)
-                if score[-1] < score[-2]:
+                if safe_score[-1] < safe_score[-2]:
                     min_idxs_list.append(n_ds - 1)
             elif n_ds == 1:
                 min_idxs_list.append(0)
@@ -475,9 +474,10 @@ def search_motifs(
             valid_ends.sort(key=lambda j: float(score[j]))
 
             for end_j in valid_ends:
-                start_j, exact_mae = _backtrack_subsequence(bt, cost_mat, end_j)
+                exact_mae = float(score[end_j])
                 if not math.isfinite(exact_mae) or exact_mae >= max_mae_cents:
                     continue
+                start_j = _backtrack_subsequence(bt, end_j)
 
                 m_t_start = float(start_j * eff_hop_s)
                 m_t_end = min(t_dur_total, float((end_j + 1) * eff_hop_s))
