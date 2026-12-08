@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from core.gamaka import (
     GAMAKA_REGISTRY,
+    LABEL_SOURCE_HEURISTIC,
+    SPAN_FEATURE_KEYS,
     MacroState,
     compute_pitch_kinematics,
+    count_distinct_swaras_crossed,
     export_taxonomy,
+    extract_span_features,
     project_label,
     segment_gamakas,
 )
@@ -195,3 +201,104 @@ def test_synthetic_composite_phrase_segmentation_and_lenses() -> None:
 
     # 4. Seamless transition from nyasa -> etrajaru or dhalu -> kampita triggers is_misrita compound flag
     assert any(e.is_misrita for e in res.events), "Expected is_misrita=True on seamlessly chained macro families"
+
+    # 5. Honest telemetry (no uncalibrated confidence percentages)
+    for ev in res.events:
+        assert ev.confidence is None
+        assert ev.label_source == LABEL_SOURCE_HEURISTIC
+
+
+def test_multinote_shanmukhapriya_sweep_not_single_swara_kampita() -> None:
+    """A 385c+ multi-swara G2-M2-P-D1 sweep in shanmukhapriya must NOT be labeled single-swara kampita."""
+    dt = 0.01
+    dur_s = 1.0
+    n = int(round(dur_s / dt))
+    t = np.arange(n, dtype=np.float64) * dt
+    # Curved multi-swara brikka sweeping G2 (300c) <-> M2 (600c) <-> P (700c) <-> D1 (800c)
+    knots_t = np.array([0.0, 0.10, 0.22, 0.34, 0.48, 0.62, 0.74, 0.86, 0.99])
+    knots_c = np.array([305.0, 600.0, 700.0, 800.0, 600.0, 310.0, 605.0, 795.0, 695.0])
+    cents = np.interp(t, knots_t, knots_c)
+    voiced = np.ones(n, dtype=bool)
+    rms = np.full(n, 0.80, dtype=np.float64)
+
+    assert count_distinct_swaras_crossed(cents, raga="shanmukhapriya") >= 3
+
+    kin = compute_pitch_kinematics(t, cents, voiced)
+    res = segment_gamakas(t, cents, kin.velocity_cents_per_s, voiced, rms=rms, voice="vocal", raga="shanmukhapriya")
+    assert res.events, "Expected at least one detected event on multi-swara sweep"
+    assert all(e.primitive_id != "kampita" for e in res.events), (
+        f"Multi-swara sweep was misclassified as single-swara kampita: {res.events}"
+    )
+    assert any(e.is_multi_swara and e.primitive_id in ("vali_kurula", "murchana") for e in res.events), (
+        f"Expected multi-swara vali_kurula/murchana in {res.events}"
+    )
+
+
+def test_held_note_with_60c_natural_vibrato_stays_nyasa() -> None:
+    """A held Tara Pa (1900c) with 60c natural vibrato (+/-30c) at 4.7 Hz must remain NYASA."""
+    dt = 0.01
+    n = 120  # 1.2s
+    t = np.arange(n, dtype=np.float64) * dt
+    cents = 1900.0 + 30.0 * np.sin(2.0 * np.pi * 4.7 * t)  # 60c peak-to-peak vibrato
+    voiced = np.ones(n, dtype=bool)
+    rms = np.full(n, 0.75, dtype=np.float64)
+
+    kin = compute_pitch_kinematics(t, cents, voiced)
+    res = segment_gamakas(t, cents, kin.velocity_cents_per_s, voiced, rms=rms, voice="violin", raga="shanmukhapriya")
+
+    assert res.summary["nyasa_pct"] >= 85.0, f"Natural 60c vibrato leaked out of NYASA: {res.summary}"
+    assert all(e.primitive_id != "kampita" for e in res.events), (
+        f"Natural 60c vibrato misclassified as kampita: {res.events}"
+    )
+    assert any(e.primitive_id == "nyasa" for e in res.events)
+
+
+def test_steep_continuous_drop_recovered_as_glide_accent() -> None:
+    """A steep continuous Tara Pa -> Tara Sa (1900c -> 1200c over 0.14s) drop stays intact as GLIDE_ACCENT."""
+    dt = 0.01
+    # 0.45s hold on Ṗ (1900c) -> 0.14s steep drop to Ṡ (1200c) -> 0.45s hold on Ṡ (1200c)
+    c_hold1 = np.full(45, 1900.0)
+    u = np.linspace(0.0, 1.0, 14)
+    c_drop = 1900.0 - 700.0 * (0.5 - 0.5 * np.cos(np.pi * u))
+    c_hold2 = np.full(45, 1200.0)
+    cents = np.concatenate([c_hold1, c_drop, c_hold2])
+    n = cents.size
+    t = np.arange(n, dtype=np.float64) * dt
+    voiced = np.ones(n, dtype=bool)
+    rms = np.full(n, 0.78, dtype=np.float64)
+
+    kin = compute_pitch_kinematics(t, cents, voiced)
+    res = segment_gamakas(t, cents, kin.velocity_cents_per_s, voiced, rms=rms, voice="violin", raga="shanmukhapriya")
+
+    glide_events = [e for e in res.events if e.macro_state == int(MacroState.GLIDE_ACCENT)]
+    assert glide_events, f"Steep Ṗ -> Ṡ drop was severed or missed; events={res.events}, states={res.states.tolist()}"
+    assert any(e.primitive_id in ("dhalu", "irakkajaru") for e in glide_events), (
+        f"Expected dhalu/irakkajaru on steep drop, got {glide_events}"
+    )
+
+
+def test_extract_span_features_finite_and_complete() -> None:
+    """extract_span_features must return all 25 standardized finite float features."""
+    times, cents, rms, voiced, _, _ = _build_synthetic_composite_phrase()
+    kin = compute_pitch_kinematics(times, cents, voiced)
+
+    feats = extract_span_features(
+        times,
+        cents,
+        kin.velocity_cents_per_s,
+        voiced,
+        rms,
+        1.7,
+        3.1,
+        raga="shanmukhapriya",
+    )
+    assert set(feats.keys()) == set(SPAN_FEATURE_KEYS)
+    assert len(feats) == 25
+    for k, val in feats.items():
+        assert isinstance(val, float), f"Feature {k} is not float: {type(val)}"
+        assert math.isfinite(val), f"Feature {k} is non-finite: {val}"
+
+    assert feats["duration_s"] > 1.2
+    assert feats["oscillation_rate_hz"] >= 4.0
+    assert feats["local_excursion_cents"] >= 120.0
+    assert feats["swaras_crossed"] >= 1.0

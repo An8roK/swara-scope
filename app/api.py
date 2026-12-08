@@ -15,7 +15,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -24,8 +24,14 @@ from pydantic import BaseModel, Field
 from app.analysis import (
     build_clip_analysis_payload,
     compute_phrase_metrics_payload,
+    compute_span_features_for_clip,
     list_cached_clips,
     resolve_stem_file,
+)
+from app.annotations import (
+    append_annotation,
+    load_latest_annotations,
+    summarize_annotations,
 )
 from core import __version__ as CORE_VERSION
 from core.cache import CacheStore, compute_file_sha256, compute_run_key
@@ -57,6 +63,20 @@ class PhraseMetricsRequest(BaseModel):
     start_s: float = Field(..., ge=0.0, description="Loop start time in seconds")
     end_s: float = Field(..., gt=0.0, description="Loop end time in seconds")
     tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
+    raga: str | None = Field(default=None, description="Optional raga key for raga-rail gamaka segmentation")
+
+
+class AnnotationCreateRequest(BaseModel):
+    clip_id: str = Field(..., min_length=4)
+    voice: Literal["vocal", "violin"] = Field(...)
+    start_s: float = Field(..., ge=0.0)
+    end_s: float = Field(..., gt=0.0)
+    tonic_hz: float = Field(..., gt=0.0)
+    raga: str = Field(default="chromatic")
+    predicted_primitive: str = Field(..., min_length=1)
+    true_label: str = Field(..., min_length=1)
+    status: Literal["confirmed", "relabeled", "multi_swara", "rejected"] = Field(...)
+    notes: str | None = Field(default=None)
 
 
 class AnalyzeClipRequest(BaseModel):
@@ -159,11 +179,20 @@ def _build_range_response(path: Path, range_header: str | None) -> StreamingResp
     )
 
 
-def create_api_router(cache_dir: Path, model_dir: Path) -> APIRouter:
-    """Create the FastAPI router bound to ``cache_dir`` and ``model_dir``."""
+def create_api_router(
+    cache_dir: Path,
+    model_dir: Path,
+    annotations_path: Path | None = None,
+) -> APIRouter:
+    """Create the FastAPI router bound to ``cache_dir``, ``model_dir``, and ``annotations_path``."""
     router = APIRouter(prefix="/api", tags=["swarascope"])
     resolved_cache = cache_dir.resolve()
     resolved_models = model_dir.resolve()
+    resolved_annotations = (
+        annotations_path.resolve()
+        if annotations_path is not None
+        else (Path(__file__).resolve().parents[1] / "data" / "annotations.jsonl")
+    )
 
     # Enforce strictly single-concurrency GPU execution so RTX 3060 VRAM stays < 5.5 GiB
     gpu_lock = asyncio.Lock()
@@ -182,6 +211,7 @@ def create_api_router(cache_dir: Path, model_dir: Path) -> APIRouter:
     async def get_clip_analysis(
         clip_id: str,
         tonic_hz: float | None = Query(default=None, gt=0.0),
+        raga: str | None = Query(default=None),
         max_points: int | None = Query(default=None, ge=100, le=50000),
     ) -> dict[str, Any]:
         _validate_clip_id(clip_id, resolved_cache)
@@ -190,6 +220,7 @@ def create_api_router(cache_dir: Path, model_dir: Path) -> APIRouter:
                 resolved_cache,
                 clip_id,
                 tonic_hz=tonic_hz,
+                raga=raga,
                 max_points=max_points,
             )
         except Exception as exc:
@@ -218,9 +249,61 @@ def create_api_router(cache_dir: Path, model_dir: Path) -> APIRouter:
                 body.start_s,
                 body.end_s,
                 tonic_hz=body.tonic_hz,
+                raga=body.raga,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/annotations", status_code=201)
+    async def post_annotation(body: AnnotationCreateRequest) -> dict[str, Any]:
+        _validate_clip_id(body.clip_id, resolved_cache)
+        if body.end_s <= body.start_s:
+            raise HTTPException(status_code=422, detail="end_s must be strictly greater than start_s.")
+        try:
+            features, eff_tonic_hz, eff_raga = compute_span_features_for_clip(
+                resolved_cache,
+                body.clip_id,
+                voice=body.voice,
+                start_s=body.start_s,
+                end_s=body.end_s,
+                tonic_hz=body.tonic_hz,
+                raga=body.raga,
+            )
+            record = append_annotation(
+                resolved_annotations,
+                clip_id=body.clip_id,
+                voice=body.voice,
+                start_s=body.start_s,
+                end_s=body.end_s,
+                tonic_hz=eff_tonic_hz,
+                raga=eff_raga,
+                predicted_primitive=body.predicted_primitive,
+                true_label=body.true_label,
+                status=body.status,
+                features=features,
+                notes=body.notes,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to save annotation: {exc}") from exc
+        summary = summarize_annotations(resolved_annotations)
+        return {"annotation": record, "summary": summary}
+
+    @router.get("/annotations")
+    async def get_annotations(clip_id: str | None = Query(default=None)) -> dict[str, Any]:
+        records = load_latest_annotations(resolved_annotations, clip_id=clip_id)
+        summary = summarize_annotations(resolved_annotations, clip_id=clip_id)
+        return {
+            "annotations": records,
+            "total": summary["total"],
+            "confirmed": summary["confirmed"],
+            "relabeled": summary["relabeled"],
+            "multi_swara": summary["multi_swara"],
+            "rejected": summary["rejected"],
+        }
+
+    @router.get("/annotations/summary")
+    async def get_annotations_summary(clip_id: str | None = Query(default=None)) -> dict[str, Any]:
+        return summarize_annotations(resolved_annotations, clip_id=clip_id)
 
     def _run_pipeline_sync(job_id: str, req: AnalyzeClipRequest) -> None:
         job = jobs[job_id]

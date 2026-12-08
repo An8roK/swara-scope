@@ -8,9 +8,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# SwaraScope Local Caches, Models & Audio Artifacts
+# SwaraScope Local Caches, Models, Annotations & Audio Artifacts
 .cache/
 models/
+data/annotations.jsonl
 *.wav
 *.flac
 *.mp3

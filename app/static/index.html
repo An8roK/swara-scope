@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.2.0</span>
+          <span class="brand-badge">v0.2.1</span>
         </div>
       </div>
 
@@ -302,7 +302,60 @@
           </div>
 
           <div id="treatiseInspector" class="treatise-inspector">
-            <span class="insp-placeholder">Click any ornament pill to loop &amp; inspect cross-treatise nomenclature</span>
+            <span class="insp-placeholder">Click any ornament pill or drag a loop to inspect &amp; verify</span>
+          </div>
+
+          <!-- Active-Learning Inline Verify / Relabel Bar -->
+          <div id="annotationBar" class="annotation-bar" aria-label="Active-learning annotation bar">
+            <div class="anno-left">
+              <span class="tray-label">Label</span>
+              <select id="annoVoiceSelect" class="anno-select anno-voice-select" aria-label="Annotation voice">
+                <option value="vocal">Vocal</option>
+                <option value="violin">Violin</option>
+              </select>
+              <button id="annoConfirmBtn" class="anno-btn confirm" type="button" title="Confirm heuristic label">✓ Confirm</button>
+              <select id="annoRelabelSelect" class="anno-select anno-relabel-select" aria-label="Relabel ornament">
+                <option value="">Relabel ▾</option>
+                <optgroup label="Nyasa / Hold">
+                  <option value="nyasa">Natural Vibrato / Nyasa</option>
+                </optgroup>
+                <optgroup label="Oscillation">
+                  <option value="kampita">Kampita</option>
+                  <option value="andolita">Andolita</option>
+                  <option value="tiripa">Tiripa</option>
+                  <option value="plavita">Plavita</option>
+                  <option value="lina">Lina</option>
+                </optgroup>
+                <optgroup label="Glides &amp; Accents">
+                  <option value="etrajaru">Etrajāru (Asc Glide)</option>
+                  <option value="irakkajaru">Irakkajāru (Desc Glide)</option>
+                  <option value="dhalu">Dhalu (Wide Leap)</option>
+                  <option value="nokku">Nokku</option>
+                  <option value="orikkai">Orikkai</option>
+                  <option value="odukkal">Odukkal</option>
+                  <option value="namita">Namita</option>
+                  <option value="ravai_khandippu">Ravai / Khandippu</option>
+                </optgroup>
+                <optgroup label="Strikes &amp; Compounds">
+                  <option value="sphurita">Sphurita</option>
+                  <option value="tripuccha">Tripuccha</option>
+                  <option value="ahata">Ahata</option>
+                  <option value="pratyahata">Pratyahata</option>
+                  <option value="vali_kurula">Vali / Kurula</option>
+                  <option value="murchana">Murchana</option>
+                </optgroup>
+                <optgroup label="Structural / Other">
+                  <option value="multi_swara">Multi-Swara Phrase</option>
+                  <option value="not_an_ornament">Not an Ornament</option>
+                </optgroup>
+              </select>
+              <button id="annoSaveBtn" class="anno-btn save" type="button">Save</button>
+              <button id="annoRejectBtn" class="anno-btn reject" type="button" title="Reject false detection">✕ Reject</button>
+            </div>
+            <div class="anno-right">
+              <span id="annoFeedbackText" class="anno-feedback"></span>
+              <span id="annoCounterPill" class="anno-counter">Dataset: 0 verified</span>
+            </div>
           </div>
         </div>
       </div>

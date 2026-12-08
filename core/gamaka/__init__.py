@@ -1,12 +1,22 @@
 """SwaraScope gamaka kinematics, kampita oscillation, DTW shadowing, and cross-treatise segmentation."""
 
+from core.gamaka.features import SPAN_FEATURE_KEYS, extract_span_features
 from core.gamaka.kampita import KampitaMetrics, analyze_kampita, continuous_voiced_segments
 from core.gamaka.kinematics import (
     PitchKinematics,
     compute_pitch_kinematics,
     voiced_segments,
 )
+from core.gamaka.ragas import (
+    RAGA_RAILS_CENTS,
+    count_distinct_swaras_crossed,
+    get_raga_rails,
+    infer_raga_from_text,
+    nearest_raga_rail_distance,
+    normalize_raga_key,
+)
 from core.gamaka.segmentation import (
+    LABEL_SOURCE_HEURISTIC,
     GamakaEvent,
     GamakaSegmentationResult,
     cents_to_carnatic_swara,
@@ -33,9 +43,12 @@ __all__ = [
     "GamakaPrimitive",
     "GamakaSegmentationResult",
     "KampitaMetrics",
+    "LABEL_SOURCE_HEURISTIC",
     "MACRO_STATE_META",
     "MacroState",
     "PitchKinematics",
+    "RAGA_RAILS_CENTS",
+    "SPAN_FEATURE_KEYS",
     "ShadowingResult",
     "VALID_LENSES",
     "analyze_kampita",
@@ -43,9 +56,15 @@ __all__ = [
     "compute_pitch_kinematics",
     "compute_shadowing_lag",
     "continuous_voiced_segments",
+    "count_distinct_swaras_crossed",
     "export_taxonomy",
     "extract_gamaka_events",
+    "extract_span_features",
     "get_primitive",
+    "get_raga_rails",
+    "infer_raga_from_text",
+    "nearest_raga_rail_distance",
+    "normalize_raga_key",
     "project_all_lenses",
     "project_label",
     "segment_gamakas",

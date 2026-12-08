@@ -1,12 +1,17 @@
-"""Two-tier kinematic + RMS gamaka segmentation engine for SwaraScope v0.2.0.
+"""Two-tier kinematic + RMS gamaka segmentation engine for SwaraScope v0.2.1.
 
 Layer 1: Pure-NumPy sticky 5-state Viterbi macro decoder assigning every voiced
          10 ms frame to ``NYASA`` (1), ``OSCILLATION`` (2), ``GLIDE_ACCENT`` (3),
          ``STRIKE_COMPOUND`` (4), or ``TRANSITION`` (5) (with ``UNVOICED`` = 0).
-Layer 2: Fine-grained acoustic-primitive sub-classifier that splits stitched
-         same-macro blocks at kinematic regime shifts and classifies each event
-         into one of the observable primitives in :mod:`core.gamaka.taxonomy`,
-         attaching cross-treatise projections and secondary ``is_misrita`` flags.
+         Uses slope-aware ramp continuity (preserving steep slides up to 420c/10ms
+         when adjacent slopes align) and separates natural 50-70c vibrato from
+         true Carnatic kampita (>= 80c local excursion).
+Layer 2: Raga-rail-aware fine-grained acoustic-primitive sub-classifier that
+         splits stitched blocks at kinematic regime shifts, guards against
+         labeling multi-swara sweeps (>= 3 raga swaras or >= 280c multi-degree
+         phrases) as single-swara kampita, emits transparent physical telemetry
+         (no uncalibrated heuristic confidence percentages), and attaches
+         cross-treatise projections and secondary ``is_misrita`` flags.
 """
 
 from __future__ import annotations
@@ -18,29 +23,23 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d, maximum_filter1d, minimum_filter1d, uniform_filter1d
 from scipy.signal import detrend, find_peaks
 
-from core.gamaka.kampita import continuous_voiced_segments
+from core.gamaka.ragas import count_distinct_swaras_crossed, normalize_raga_key
 from core.gamaka.taxonomy import (
     MACRO_STATE_META,
     MacroState,
     project_all_lenses,
 )
 
+LABEL_SOURCE_HEURISTIC = "heuristic_v021"
+
 _SWARA_LABELS = ("S", "R₁", "R₂", "G₂", "G₃", "M₁", "M₂", "P", "D₁", "D₂", "N₂", "N₃")
 _TARA_MAP = {"S": "Ṡ", "R": "Ṙ", "G": "Ġ", "M": "Ṁ", "P": "Ṗ", "D": "Ḋ", "N": "Ṅ"}
 _MANDRA_MAP = {"S": "Ṣ", "R": "Ṛ", "G": "G̣", "M": "Ṃ", "P": "P̣", "D": "Ḍ", "N": "Ṇ"}
 
-_ACTIVE_STATES = (
-    int(MacroState.NYASA),
-    int(MacroState.OSCILLATION),
-    int(MacroState.GLIDE_ACCENT),
-    int(MacroState.STRIKE_COMPOUND),
-    int(MacroState.TRANSITION),
-)
-
 
 @dataclass(frozen=True)
 class GamakaEvent:
-    """Single detected acoustic-primitive gamaka event with cross-treatise labels."""
+    """Single detected acoustic-primitive gamaka event with transparent physical telemetry."""
 
     voice: str
     primitive_id: str
@@ -55,9 +54,14 @@ class GamakaEvent:
     anchor_swara: str
     delta_cents: float
     excursion_cents: float
+    total_span_cents: float
     rate_hz: float
-    confidence: float
+    swaras_crossed: int
+    rms_pulses: int
+    is_multi_swara: bool
     is_misrita: bool
+    confidence: float | None
+    label_source: str
     treatise_labels: dict[str, str | None]
 
     def to_dict(self) -> dict[str, Any]:
@@ -93,6 +97,60 @@ def _sigmoid(x: np.ndarray | float) -> np.ndarray | float:
     return 1.0 / (1.0 + np.exp(-np.clip(x, -20.0, 20.0)))
 
 
+def _slope_aware_voiced_segments(
+    cents: np.ndarray,
+    voiced: np.ndarray,
+    *,
+    base_jump_cents: float = 250.0,
+    steep_glide_jump_cents: float = 420.0,
+) -> list[tuple[int, int]]:
+    """Split voiced contours at NaN and discontinuous jumps while preserving steep monotonic slides.
+
+    Allows steps between ``base_jump_cents`` (250c) and ``steep_glide_jump_cents``
+    (420c per 10 ms frame) *only* when the adjacent pitch step shares consistent
+    slope direction (continuous steep slide like Ṗ -> Ṡ), while breaking isolated
+    octave jumps (> 420c) or non-monotonic glitches cleanly.
+    """
+    c = np.asarray(cents, dtype=np.float64)
+    v = np.asarray(voiced, dtype=bool) & np.isfinite(c)
+    n = v.size
+    if n == 0:
+        return []
+
+    segments: list[tuple[int, int]] = []
+    seg_start: int | None = None
+
+    for i in range(n):
+        if not v[i]:
+            if seg_start is not None:
+                segments.append((seg_start, i))
+                seg_start = None
+            continue
+
+        if seg_start is None:
+            seg_start = i
+            continue
+
+        step = c[i] - c[i - 1]
+        abs_step = abs(step)
+        if abs_step <= base_jump_cents:
+            continue
+
+        if abs_step <= steep_glide_jump_cents:
+            # Keep intact only if adjacent step shares consistent slope direction
+            prev_aligned = (i - 2 >= seg_start) and ((c[i - 1] - c[i - 2]) * step > 0.0) and abs(c[i - 1] - c[i - 2]) >= 25.0
+            next_aligned = (i + 1 < n) and v[i + 1] and ((c[i + 1] - c[i]) * step > 0.0) and abs(c[i + 1] - c[i]) >= 25.0
+            if prev_aligned or next_aligned:
+                continue
+
+        segments.append((seg_start, i))
+        seg_start = i
+
+    if seg_start is not None:
+        segments.append((seg_start, n))
+    return segments
+
+
 def _compute_segment_features(
     c: np.ndarray,
     v: np.ndarray,
@@ -104,6 +162,8 @@ def _compute_segment_features(
     c_smooth = gaussian_filter1d(c, sigma=1.0, mode="nearest") if n >= 5 else c.copy()
     v_smooth = gaussian_filter1d(v, sigma=1.2, mode="nearest") if n >= 5 else v.copy()
     abs_vel_s = uniform_filter1d(np.abs(v_smooth), size=min(15, max(3, n)), mode="nearest")
+    # Crisp 90 ms local velocity captures fast steep glides (e.g. 0.12-0.18s Ṗ -> Ṡ drops)
+    abs_vel_fast = uniform_filter1d(np.abs(v_smooth), size=min(9, max(3, n)), mode="nearest")
 
     # Short window (~190 ms) captures crisp glides, accents, and fast tiripa
     w_s = min(19, max(5, n | 1))
@@ -116,6 +176,15 @@ def _compute_segment_features(
     i_hi_s = np.clip(idx + h_s, 0, n - 1)
     net_disp_s = np.abs(c_smooth[i_hi_s] - c_smooth[i_lo_s])
     mono_s = net_disp_s / (span_s + 1e-6)
+
+    # Compact 110 ms directional ramp window for steep continuous slides (Ṗ -> Ṡ)
+    w_r = min(11, max(5, n | 1))
+    h_r = w_r // 2
+    span_r = maximum_filter1d(c_smooth, size=w_r, mode="nearest") - minimum_filter1d(
+        c_smooth, size=w_r, mode="nearest"
+    )
+    net_disp_r = np.abs(c_smooth[np.clip(idx + h_r, 0, n - 1)] - c_smooth[np.clip(idx - h_r, 0, n - 1)])
+    mono_r = net_disp_r / (span_r + 1e-6)
 
     # Medium window (~450 ms) captures slower andolita (1.2-3.0 Hz) oscillations
     w_m = min(45, max(9, n | 1))
@@ -132,7 +201,6 @@ def _compute_segment_features(
     v_sign = np.zeros(n, dtype=np.int8)
     v_sign[v_smooth > 90.0] = 1
     v_sign[v_smooth < -90.0] = -1
-    # Propagate last non-zero sign so zero-plateaus between half-cycles count cleanly
     last_s = 0
     for k in range(n):
         if v_sign[k] != 0:
@@ -155,8 +223,6 @@ def _compute_segment_features(
         rms_peaks, _ = find_peaks(rms_s, prominence=0.07, distance=max(6, int(round(0.10 / dt_s))))
         rms_valleys, _ = find_peaks(-rms_s, prominence=0.07, distance=max(6, int(round(0.08 / dt_s))))
 
-        # Mark multi-pulse strike neighborhoods where 2+ RMS peaks bracket a clear valley
-        # on a near-repeated swara anchor (net displacement < 90c across the strike span).
         if rms_peaks.size >= 2 and rms_valleys.size >= 1:
             for p_idx in range(rms_peaks.size - 1):
                 p1 = int(rms_peaks[p_idx])
@@ -167,9 +233,7 @@ def _compute_segment_features(
                     if between.size >= 1:
                         lo_w = max(0, p1 - 12)
                         hi_w = min(n, p2 + 16)
-                        # Confirm repeated/paired anchor (not a long continuous multi-cycle kampita)
                         if abs(c_smooth[p2] - c_smooth[p1]) <= 95.0:
-                            # Check for lower-neighbor micro-dip OR distinct amplitude valley
                             v_mid = int(between[0])
                             dip_c = min(c_smooth[p1], c_smooth[p2]) - float(np.min(c_smooth[p1 : p2 + 1]))
                             val_depth = min(rms_s[p1], rms_s[p2]) - float(rms_s[v_mid])
@@ -179,9 +243,6 @@ def _compute_segment_features(
                                     min(1.0, 0.68 + 0.008 * dip_c + 0.6 * val_depth),
                                 )
 
-        # Detect nokku-like single upper-stress attacks: sharp RMS peak coinciding with
-        # an upper pitch excursion (>= +50c above settling tail) that descends monotonically
-        # onto a steady anchor without rebounding into periodic oscillation.
         for pk in rms_peaks:
             pk_i = int(pk)
             tail_end = min(n, pk_i + int(round(0.38 / dt_s)))
@@ -195,7 +256,6 @@ def _compute_segment_features(
             c_tail = float(np.median(tail_slice))
             tail_std = float(np.std(tail_slice))
             overshoot = c_peak - c_tail
-            # Nokku settles cleanly (low tail_std, few zero-crossings after drop)
             if overshoot >= 50.0 and tail_std <= 22.0 and zc_med[min(n - 1, pk_i + 6)] <= 1.5:
                 nokku_score[head_start:tail_end] = np.maximum(
                     nokku_score[head_start:tail_end],
@@ -206,9 +266,13 @@ def _compute_segment_features(
         "c_smooth": c_smooth,
         "v_smooth": v_smooth,
         "abs_vel_s": abs_vel_s,
+        "abs_vel_fast": abs_vel_fast,
         "span_s": span_s,
         "net_disp_s": net_disp_s,
         "mono_s": mono_s,
+        "span_r": span_r,
+        "net_disp_r": net_disp_r,
+        "mono_r": mono_r,
         "span_m": span_m,
         "net_disp_m": net_disp_m,
         "rev_m": rev_m,
@@ -226,10 +290,14 @@ def _viterbi_decode_segment(feats: dict[str, np.ndarray]) -> np.ndarray:
         return np.empty(0, dtype=np.int8)
 
     abs_vel = feats["abs_vel_s"]
+    abs_vel_fast = feats["abs_vel_fast"]
     span_s = feats["span_s"]
     net_disp_s = feats["net_disp_s"]
     mono_s = feats["mono_s"]
+    net_disp_r = feats["net_disp_r"]
+    mono_r = feats["mono_r"]
     span_m = feats["span_m"]
+    net_disp_m = feats["net_disp_m"]
     rev_m = feats["rev_m"]
     zc_s = feats["zc_short"]
     zc_m = feats["zc_med"]
@@ -240,35 +308,49 @@ def _viterbi_decode_segment(feats: dict[str, np.ndarray]) -> np.ndarray:
     # idx 0: NYASA, 1: OSCILLATION, 2: GLIDE_ACCENT, 3: STRIKE_COMPOUND, 4: TRANSITION
     emit = np.full((n, 5), -3.5, dtype=np.float64)
 
-    # 0: NYASA — low velocity, low short & medium span (allowing natural human
-    # breath micro-drift on karvai holds), no strike/nokku burst.
+    # Ultra-fast tiripa micro-flutter (>= 7.0 Hz -> >= 2.6 zero-crossings in 190 ms, >= 40c excursion)
+    tiripa_fast = _sigmoid((zc_s - 2.35) / 0.35) * _sigmoid((span_m - 42.0) / 8.0)
+
+    # Steep high-velocity directional ramp (e.g. Ṗ -> Ṡ -500c over 0.14s, |dc_dt| >= 1100 c/s)
+    steep_ramp = (
+        _sigmoid((mono_r - 0.78) / 0.08)
+        * _sigmoid((net_disp_r - 115.0) / 25.0)
+        * _sigmoid((abs_vel_fast - 1050.0) / 180.0)
+    )
+
+    # 0: NYASA — steady anchor hold; tolerates gentle 50-70c natural bow/vocal vibrato
+    # (span_m < 80c and low net drift) while rejecting steep ramps and fast >= 7 Hz tiripa.
     p_nyasa = (
-        _sigmoid((210.0 - abs_vel) / 50.0)
-        * _sigmoid((46.0 - span_s) / 12.0)
-        * _sigmoid((72.0 - span_m) / 16.0)
+        _sigmoid((78.0 - span_m) / 10.0)
+        * _sigmoid((74.0 - span_s) / 10.0)
+        * _sigmoid((48.0 - net_disp_m) / 12.0)
+        * (1.0 - 0.90 * tiripa_fast)
+        * (1.0 - 0.90 * steep_ramp)
         * (1.0 - 0.85 * strike)
-        * (1.0 - 0.75 * nokku)
+        * (1.0 - 0.78 * nokku)
     )
     emit[:, 0] = np.log(np.clip(p_nyasa, 1e-4, 1.0))
 
-    # 1: OSCILLATION — genuine pitch reversals (zc >= 1.5 in 450ms or fast zc in 190ms)
-    # with meaningful oscillation span and non-monotonic reversal ratio.
-    osc_reversals = np.maximum(
-        _sigmoid((zc_m - 1.35) / 0.45) * _sigmoid((rev_m - 0.36) / 0.12),
-        _sigmoid((zc_s - 1.15) / 0.35),
+    # 1: OSCILLATION — genuine Carnatic kampita/andolita (>= 80c local swing) OR
+    # ultra-fast tiripa flutter (>= 7.0 Hz, >= 40c). Gentle 50-70c vibrato stays NYASA.
+    osc_reversals = _sigmoid((zc_m - 1.35) / 0.45) * _sigmoid((rev_m - 0.36) / 0.12)
+    osc_span = _sigmoid((span_m - 82.0) / 10.0)
+    p_osc = (
+        np.maximum(osc_reversals * osc_span, tiripa_fast)
+        * (1.0 - 0.90 * steep_ramp)
+        * (1.0 - 0.85 * strike)
+        * (1.0 - 0.80 * nokku)
     )
-    osc_span = _sigmoid((span_m - 46.0) / 12.0)
-    p_osc = osc_reversals * osc_span * (1.0 - 0.85 * strike) * (1.0 - 0.80 * nokku)
     emit[:, 1] = np.log(np.clip(p_osc, 1e-4, 1.0))
 
-    # 2: GLIDE_ACCENT — strong monotonic displacement OR upper-stress nokku attack
+    # 2: GLIDE_ACCENT — smooth monotonic glide, steep high-velocity slide, or upper-stress nokku
     p_glide = (
         _sigmoid((mono_s - 0.68) / 0.10)
-        * _sigmoid((net_disp_s - 48.0) / 18.0)
+        * _sigmoid((net_disp_s - 52.0) / 18.0)
         * _sigmoid((abs_vel - 190.0) / 70.0)
         * _sigmoid((1.2 - zc_s) / 0.35)
     )
-    p_glide_accent = np.maximum(p_glide, nokku) * (1.0 - 0.70 * strike)
+    p_glide_accent = np.maximum(np.maximum(p_glide, steep_ramp), nokku) * (1.0 - 0.70 * strike)
     emit[:, 2] = np.log(np.clip(p_glide_accent, 1e-4, 1.0))
 
     # 3: STRIKE_COMPOUND — multi-pulse RMS valleys / lower-dip repeated swara strikes
@@ -276,10 +358,10 @@ def _viterbi_decode_segment(feats: dict[str, np.ndarray]) -> np.ndarray:
     emit[:, 3] = np.log(np.clip(p_strike, 1e-4, 1.0))
 
     # 4: TRANSITION — modest fallback for brief ambiguous connectors
-    emit[:, 4] = -1.85
+    emit[:, 4] = -1.95
 
     # Sticky transition matrix (rows = prev state, cols = next state)
-    stay_probs = np.array([0.94, 0.95, 0.87, 0.92, 0.72], dtype=np.float64)
+    stay_probs = np.array([0.94, 0.95, 0.86, 0.92, 0.72], dtype=np.float64)
     trans = np.zeros((5, 5), dtype=np.float64)
     for i in range(5):
         off = (1.0 - stay_probs[i]) / 4.0
@@ -292,7 +374,7 @@ def _viterbi_decode_segment(feats: dict[str, np.ndarray]) -> np.ndarray:
     dp[0] = emit[0]
 
     for t in range(1, n):
-        scores = dp[t - 1][:, None] + trans  # (5, 5)
+        scores = dp[t - 1][:, None] + trans
         best_prev = np.argmax(scores, axis=0)
         dp[t] = scores[best_prev, np.arange(5)] + emit[t]
         bp[t] = best_prev
@@ -303,7 +385,6 @@ def _viterbi_decode_segment(feats: dict[str, np.ndarray]) -> np.ndarray:
     for t in range(n - 2, -1, -1):
         path_idx[t] = bp[t + 1, path_idx[t + 1]]
 
-    # Map indices 0..4 -> MacroState values 1..5
     states = (path_idx + 1).astype(np.int8)
     return _cleanup_micro_runs(states)
 
@@ -340,7 +421,6 @@ def _cleanup_micro_runs(states: np.ndarray) -> np.ndarray:
                 left_st = runs[r_idx - 1][2] if r_idx > 0 else None
                 right_st = runs[r_idx + 1][2] if r_idx + 1 < len(runs) else None
                 if left_st is not None and right_st is not None:
-                    # Prefer matching neighbor, else longer neighbor
                     if left_st == right_st:
                         target = left_st
                     else:
@@ -381,7 +461,6 @@ def _estimate_local_osc_rate(c_seg: np.ndarray, fs: float) -> tuple[float, float
         delta = 0.0
     rate_hz = float((p_local + delta) * (fs / float(n_fft)))
 
-    # Robust crest-to-trough excursion
     period = fs / max(rate_hz, 1.0)
     min_dist = max(2, int(round(0.45 * period)))
     pks, _ = find_peaks(osc, distance=min_dist, prominence=10.0)
@@ -401,7 +480,7 @@ def _split_oscillation_regimes(c_seg: np.ndarray, fs: float) -> list[tuple[int, 
 
     win_n = int(round(0.55 * fs))
     hop_n = int(round(0.10 * fs))
-    regimes: list[tuple[int, int, float]] = []  # (center_idx, rate_regime_id, anchor_cents)
+    regimes: list[tuple[int, int, float]] = []
 
     for start in range(0, n - win_n + 1, hop_n):
         sub = c_seg[start : start + win_n]
@@ -418,7 +497,6 @@ def _split_oscillation_regimes(c_seg: np.ndarray, fs: float) -> list[tuple[int, 
     if len(regimes) < 3:
         return [(0, n)]
 
-    # Smooth regime labels slightly (3-point median) to avoid single-hop flicker
     reg_arr = np.array([r[1] for r in regimes], dtype=np.int32)
     anc_arr = np.array([r[2] for r in regimes], dtype=np.float64)
     smooth_reg = reg_arr.copy()
@@ -449,7 +527,6 @@ def _split_glide_block(c_seg: np.ndarray, v_seg: np.ndarray, fs: float) -> list[
     abs_v = np.abs(v_s)
     min_sub = int(round(0.16 * fs))
 
-    # Check for clear direction reversal (e.g. ascending glide followed by descending accent)
     sign_changes = np.flatnonzero(v_s[1:] * v_s[:-1] < 0)
     for sc in sign_changes:
         idx = int(sc) + 1
@@ -457,7 +534,6 @@ def _split_glide_block(c_seg: np.ndarray, v_seg: np.ndarray, fs: float) -> list[
             if abs(c_seg[idx] - c_seg[0]) >= 60.0 and abs(c_seg[-1] - c_seg[idx]) >= 60.0:
                 return [(0, idx), (idx, n)]
 
-    # Check for an internal velocity valley (e.g. etrajaru -> brief inflection -> wide dhalu)
     if n >= int(round(0.48 * fs)):
         interior = abs_v[min_sub : n - min_sub]
         if interior.size > 0:
@@ -472,32 +548,90 @@ def _split_glide_block(c_seg: np.ndarray, v_seg: np.ndarray, fs: float) -> list[
     return [(0, n)]
 
 
+def _count_rms_pulses(rms_seg: np.ndarray | None, dt_s: float) -> int:
+    if rms_seg is None or rms_seg.size < 6:
+        return 0
+    rms_s = gaussian_filter1d(rms_seg.astype(np.float64), sigma=1.5, mode="nearest")
+    pks, _ = find_peaks(rms_s, prominence=0.07, distance=max(6, int(round(0.10 / dt_s))))
+    return int(pks.size)
+
+
 def _classify_primitive(
     macro_state: int,
     c_seg: np.ndarray,
     v_seg: np.ndarray,
     rms_seg: np.ndarray | None,
     dt_s: float,
-) -> tuple[str, float, float, float]:
-    """Classify a contiguous macro sub-segment into ``(primitive_id, confidence, rate_hz, excursion_c)``."""
+    *,
+    raga_key: str = "chromatic",
+) -> tuple[str, int, float, float, float, int, int, bool]:
+    """Classify a contiguous macro sub-segment with raga-rail multi-swara & vibrato guards.
+
+    Returns ``(primitive_id, final_macro_state, rate_hz, excursion_c, total_span_c,
+    swaras_crossed, rms_pulses, is_multi_swara)``.
+    """
     n = c_seg.size
     fs = 1.0 / dt_s
     dur_s = float(n) * dt_s
-    start_c = float(np.median(c_seg[: min(4, n)]))
-    end_c = float(np.median(c_seg[-min(4, n) :]))
+    start_c = float(np.median(c_seg[: min(3, n)]))
+    end_c = float(np.median(c_seg[-min(3, n) :]))
     delta_c = end_c - start_c
     abs_delta = abs(delta_c)
-    span_c = float(np.max(c_seg) - np.min(c_seg)) if n else 0.0
+    total_span_c = (
+        float(np.percentile(c_seg, 95.0) - np.percentile(c_seg, 5.0))
+        if n >= 6
+        else (float(np.max(c_seg) - np.min(c_seg)) if n else 0.0)
+    )
+    swaras_crossed = count_distinct_swaras_crossed(c_seg, raga=raga_key)
+    rms_pulses = _count_rms_pulses(rms_seg, dt_s)
+
+    diffs = np.diff(c_seg)
+    path_len = float(np.sum(np.abs(diffs))) if diffs.size else 0.0
+    mono_ratio = abs_delta / (path_len + 1e-6) if path_len > 1e-6 else 0.0
 
     # --- 1. NYASA ---
     if macro_state == int(MacroState.NYASA):
-        std_c = float(np.std(c_seg))
-        conf = float(np.clip(1.0 - std_c / 40.0, 0.50, 0.98))
-        return "nyasa", conf, 0.0, span_c
+        return "nyasa", int(MacroState.NYASA), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
 
-    # --- 2. OSCILLATION ---
+    # --- 2. OSCILLATION (with Vibrato Floor & Raga-Rail Multi-Swara Guard) ---
     if macro_state == int(MacroState.OSCILLATION):
         rate_hz, p2p_c = _estimate_local_osc_rate(c_seg, fs)
+        cycles = dur_s * rate_hz
+
+        # Multi-Swara Guard: a sweeping contour crossing >= 3 raga swaras (with span >= 240c)
+        # or spanning >= 280c across multiple scale degrees is NOT single-swara kampita.
+        is_multi_swara = (swaras_crossed >= 3 and total_span_c >= 240.0) or (
+            total_span_c >= 280.0 and swaras_crossed >= 2
+        )
+        if is_multi_swara:
+            prim = "murchana" if mono_ratio >= 0.55 else "vali_kurula"
+            return (
+                prim,
+                int(MacroState.STRIKE_COMPOUND),
+                rate_hz,
+                p2p_c,
+                total_span_c,
+                swaras_crossed,
+                rms_pulses,
+                True,
+            )
+
+        # Tiripa strictly requires ultra-fast >= 7.0 Hz, >= 40c excursion, and >= 3 cycles
+        if rate_hz >= 7.0 and p2p_c >= 40.0 and p2p_c <= 130.0 and cycles >= 3.0:
+            return "tiripa", int(MacroState.OSCILLATION), rate_hz, p2p_c, total_span_c, swaras_crossed, rms_pulses, False
+
+        # Natural Vibrato & Gliding-Ripple Guard: true kampita/andolita unconditionally
+        # requires >= 80c local detrended oscillation. Segments below 80c are either
+        # monotonic glides (if |delta| >= 80c) or held notes with natural vibrato (NYASA).
+        if p2p_c < 80.0:
+            if abs_delta >= 350.0:
+                return "dhalu", int(MacroState.GLIDE_ACCENT), 0.0, abs_delta, total_span_c, swaras_crossed, rms_pulses, swaras_crossed >= 3
+            if delta_c >= 80.0:
+                return "etrajaru", int(MacroState.GLIDE_ACCENT), 0.0, abs_delta, total_span_c, swaras_crossed, rms_pulses, False
+            if delta_c <= -80.0:
+                return "irakkajaru", int(MacroState.GLIDE_ACCENT), 0.0, abs_delta, total_span_c, swaras_crossed, rms_pulses, False
+            return "nyasa", int(MacroState.NYASA), 0.0, p2p_c, total_span_c, swaras_crossed, rms_pulses, False
+
         osc = detrend(c_seg, type="linear")
         half = max(4, n // 2)
         first_std = float(np.std(osc[:half])) + 1e-6
@@ -505,18 +639,30 @@ def _classify_primitive(
         tail_std = float(np.std(c_seg[-max(4, n // 3) :]))
         decay_ratio = second_std / first_std
 
-        if dur_s >= 0.65 and decay_ratio < 0.42 and tail_std < 18.0 and first_std >= 18.0:
-            return "lina", 0.80, rate_hz, p2p_c
-        if rate_hz >= 7.0 and p2p_c <= 130.0:
-            return "tiripa", float(np.clip(0.75 + 0.04 * (rate_hz - 7.0), 0.72, 0.96)), rate_hz, p2p_c
+        if dur_s >= 0.65 and decay_ratio < 0.42 and tail_std < 18.0 and first_std >= 22.0:
+            return "lina", int(MacroState.OSCILLATION), rate_hz, p2p_c, total_span_c, swaras_crossed, rms_pulses, False
         if dur_s >= 1.85 and rate_hz < 1.75:
-            return "plavita", 0.82, rate_hz, p2p_c
+            return "plavita", int(MacroState.OSCILLATION), rate_hz, p2p_c, total_span_c, swaras_crossed, rms_pulses, False
         if 1.0 <= rate_hz < 3.0:
-            return "andolita", float(np.clip(0.75 + 0.002 * p2p_c, 0.72, 0.95)), rate_hz, p2p_c
-        return "kampita", float(np.clip(0.76 + 0.0015 * p2p_c, 0.72, 0.96)), rate_hz, p2p_c
+            return "andolita", int(MacroState.OSCILLATION), rate_hz, p2p_c, total_span_c, swaras_crossed, rms_pulses, False
+        return "kampita", int(MacroState.OSCILLATION), rate_hz, p2p_c, total_span_c, swaras_crossed, rms_pulses, False
 
     # --- 3. GLIDE_ACCENT ---
     if macro_state == int(MacroState.GLIDE_ACCENT):
+        # Multi-swara non-monotonic curved sweep (e.g. down-and-up 430c curl across 3+ swaras)
+        # belongs to STRIKE_COMPOUND (vali_kurula), not a subtle single-swara accent.
+        if swaras_crossed >= 3 and total_span_c >= 240.0 and mono_ratio < 0.55:
+            return (
+                "vali_kurula",
+                int(MacroState.STRIKE_COMPOUND),
+                0.0,
+                total_span_c,
+                total_span_c,
+                swaras_crossed,
+                rms_pulses,
+                True,
+            )
+
         max_idx = int(np.argmax(c_seg))
         peak_above_end = float(np.max(c_seg)) - end_c
         peak_above_start = float(np.max(c_seg)) - start_c
@@ -530,7 +676,7 @@ def _classify_primitive(
 
         # Wide multi-swara leap/glide (>= 350c)
         if abs_delta >= 350.0:
-            return "dhalu", float(np.clip(0.80 + 0.0003 * (abs_delta - 350.0), 0.80, 0.96)), 0.0, abs_delta
+            return "dhalu", int(MacroState.GLIDE_ACCENT), 0.0, abs_delta, total_span_c, swaras_crossed, rms_pulses, True
 
         # Nokku: single sharp upper-stress attack with RMS accent settling cleanly onto anchor
         if (
@@ -539,51 +685,59 @@ def _classify_primitive(
             and tail_std <= 24.0
             and (has_rms_attack or (abs_delta < 120.0 and peak_above_end >= 75.0))
         ):
-            return "nokku", 0.86 if has_rms_attack else 0.76, 0.0, peak_above_end
+            return "nokku", int(MacroState.GLIDE_ACCENT), 0.0, peak_above_end, total_span_c, swaras_crossed, rms_pulses, False
 
         # Smooth ascending / descending glides (+80c .. <350c / -80c .. >-350c)
         if delta_c >= 80.0:
-            return "etrajaru", float(np.clip(0.78 + 0.0006 * delta_c, 0.75, 0.95)), 0.0, abs_delta
+            return "etrajaru", int(MacroState.GLIDE_ACCENT), 0.0, abs_delta, total_span_c, swaras_crossed, rms_pulses, False
         if delta_c <= -80.0:
             if has_rms_fall and abs_delta < 180.0:
-                return "namita", 0.78, 0.0, abs_delta
-            return "irakkajaru", float(np.clip(0.78 + 0.0006 * abs_delta, 0.75, 0.95)), 0.0, abs_delta
+                return "namita", int(MacroState.GLIDE_ACCENT), 0.0, abs_delta, total_span_c, swaras_crossed, rms_pulses, False
+            return "irakkajaru", int(MacroState.GLIDE_ACCENT), 0.0, abs_delta, total_span_c, swaras_crossed, rms_pulses, False
 
         # Brief ornamental accents (< 80c net displacement)
-        if dur_s <= 0.34 and span_c >= 90.0 and peak_speed >= 1600.0:
-            return "ravai_khandippu", 0.74, 0.0, span_c
+        if dur_s <= 0.34 and total_span_c >= 90.0 and peak_speed >= 1600.0:
+            return "ravai_khandippu", int(MacroState.GLIDE_ACCENT), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
         if peak_above_start >= 40.0 and dur_s <= 0.38:
-            return "orikkai", 0.75, 0.0, peak_above_start
+            return "orikkai", int(MacroState.GLIDE_ACCENT), 0.0, peak_above_start, total_span_c, swaras_crossed, rms_pulses, False
         if delta_c <= -25.0 and has_rms_fall:
-            return "namita", 0.74, 0.0, span_c
+            return "namita", int(MacroState.GLIDE_ACCENT), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
         if delta_c <= -25.0:
-            return "odukkal", 0.72, 0.0, span_c
-        return ("etrajaru" if delta_c >= 0 else "irakkajaru"), 0.65, 0.0, span_c
+            return "odukkal", int(MacroState.GLIDE_ACCENT), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
+        return (
+            ("etrajaru" if delta_c >= 0 else "irakkajaru"),
+            int(MacroState.GLIDE_ACCENT),
+            0.0,
+            total_span_c,
+            total_span_c,
+            swaras_crossed,
+            rms_pulses,
+            False,
+        )
 
     # --- 4. STRIKE_COMPOUND ---
     if macro_state == int(MacroState.STRIKE_COMPOUND):
-        n_pulses = 0
-        if rms_seg is not None and rms_seg.size == n:
-            rms_s = gaussian_filter1d(rms_seg.astype(np.float64), sigma=1.5, mode="nearest")
-            pks, _ = find_peaks(rms_s, prominence=0.07, distance=max(6, int(round(0.10 / dt_s))))
-            n_pulses = int(pks.size)
-
         anchor = float(np.median(c_seg))
         lower_dip = anchor - float(np.min(c_seg))
-        if n_pulses >= 3 and abs_delta < 110.0:
-            return "tripuccha", 0.85, 0.0, span_c
-        if (n_pulses == 2 or lower_dip >= 22.0) and abs_delta < 95.0:
-            return "sphurita", 0.88 if (n_pulses == 2 and lower_dip >= 22.0) else 0.78, 0.0, max(lower_dip, span_c)
+        is_multi = (swaras_crossed >= 3 and total_span_c >= 240.0) or (total_span_c >= 280.0 and swaras_crossed >= 2)
+
+        if is_multi:
+            prim = "murchana" if mono_ratio >= 0.55 else "vali_kurula"
+            return prim, int(MacroState.STRIKE_COMPOUND), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, True
+        if rms_pulses >= 3 and abs_delta < 110.0:
+            return "tripuccha", int(MacroState.STRIKE_COMPOUND), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
+        if (rms_pulses == 2 or lower_dip >= 22.0) and abs_delta < 95.0:
+            return "sphurita", int(MacroState.STRIKE_COMPOUND), 0.0, max(lower_dip, total_span_c), total_span_c, swaras_crossed, rms_pulses, False
         if delta_c >= 220.0 and dur_s >= 0.35:
-            return "murchana", 0.75, 0.0, abs_delta
+            return "murchana", int(MacroState.STRIKE_COMPOUND), 0.0, abs_delta, total_span_c, swaras_crossed, rms_pulses, swaras_crossed >= 3
         if delta_c >= 50.0:
-            return "ahata", 0.76, 0.0, span_c
+            return "ahata", int(MacroState.STRIKE_COMPOUND), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
         if delta_c <= -50.0:
-            return "pratyahata", 0.76, 0.0, span_c
-        return "vali_kurula", 0.74, 0.0, span_c
+            return "pratyahata", int(MacroState.STRIKE_COMPOUND), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
+        return "vali_kurula", int(MacroState.STRIKE_COMPOUND), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
 
     # --- 5. TRANSITION ---
-    return "transition", 0.65, 0.0, span_c
+    return "transition", int(MacroState.TRANSITION), 0.0, total_span_c, total_span_c, swaras_crossed, rms_pulses, False
 
 
 def segment_gamakas(
@@ -594,9 +748,10 @@ def segment_gamakas(
     rms: np.ndarray | None = None,
     *,
     voice: str = "vocal",
+    raga: str | None = None,
     max_jump_cents: float = 250.0,
 ) -> GamakaSegmentationResult:
-    """Run two-tier macro Viterbi + fine-grained acoustic-primitive segmentation.
+    """Run raga-aware two-tier macro Viterbi + fine-grained gamaka segmentation.
 
     Args:
         times_s: 1-D timestamp grid in seconds (typically 10 ms hop).
@@ -605,7 +760,8 @@ def segment_gamakas(
         voiced: 1-D boolean voicing mask.
         rms: Optional 1-D normalized ``[0, 1]`` RMS loudness envelope on the same grid.
         voice: Voice identifier (``"vocal"`` or ``"violin"``).
-        max_jump_cents: Break continuous pitch runs at jumps exceeding this threshold.
+        raga: Optional raga key (e.g. ``"shanmukhapriya"``, ``"thodi"``); defaults to ``"chromatic"``.
+        max_jump_cents: Base discontinuous jump threshold (steep monotonic slides up to 420c are preserved).
 
     Returns:
         :class:`GamakaSegmentationResult` with frame states, summary percentages, and events.
@@ -615,6 +771,7 @@ def segment_gamakas(
     v = np.nan_to_num(np.asarray(dc_dt, dtype=np.float64), nan=0.0)
     mask = np.asarray(voiced, dtype=bool) & np.isfinite(c)
     rms_arr = np.asarray(rms, dtype=np.float64) if rms is not None else None
+    raga_key = normalize_raga_key(raga)
 
     n = t.size
     dt_s = float(np.median(np.diff(t))) if n >= 2 else 0.01
@@ -623,7 +780,9 @@ def segment_gamakas(
     states = np.zeros(n, dtype=np.int8)
     raw_events: list[GamakaEvent] = []
 
-    for seg_start, seg_end in continuous_voiced_segments(c, mask, max_jump_cents=max_jump_cents):
+    for seg_start, seg_end in _slope_aware_voiced_segments(
+        c, mask, base_jump_cents=max_jump_cents, steep_glide_jump_cents=420.0
+    ):
         seg_len = seg_end - seg_start
         if seg_len < 4:
             continue
@@ -636,7 +795,6 @@ def segment_gamakas(
         seg_states = _viterbi_decode_segment(feats)
         states[seg_start:seg_end] = seg_states
 
-        # Extract contiguous macro runs inside this voiced segment
         run_start = 0
         macro_runs: list[tuple[int, int, int]] = []
         for idx in range(1, seg_len):
@@ -649,7 +807,6 @@ def segment_gamakas(
             sub_c = c_seg[r_a:r_b]
             sub_v = v_seg[r_a:r_b]
 
-            # Sub-segment stitched same-macro gestures at internal regime boundaries
             if m_state == int(MacroState.OSCILLATION):
                 sub_spans = _split_oscillation_regimes(sub_c, fs)
             elif m_state == int(MacroState.GLIDE_ACCENT):
@@ -662,7 +819,6 @@ def segment_gamakas(
                 g_b = seg_start + r_a + sb
                 dur_s = float(g_b - g_a) * dt_s
 
-                # Filter noisy micro-blips per spec
                 min_dur = 0.14 if m_state in (int(MacroState.NYASA), int(MacroState.OSCILLATION)) else 0.08
                 if dur_s < min_dur:
                     continue
@@ -671,7 +827,22 @@ def segment_gamakas(
                 ev_v = v[g_a:g_b]
                 ev_r = rms_arr[g_a:g_b] if rms_arr is not None else None
 
-                prim_id, conf, rate_hz, exc_c = _classify_primitive(m_state, ev_c, ev_v, ev_r, dt_s)
+                (
+                    prim_id,
+                    final_macro,
+                    rate_hz,
+                    exc_c,
+                    total_span_c,
+                    swaras_crossed,
+                    rms_pulses,
+                    is_multi_swara,
+                ) = _classify_primitive(m_state, ev_c, ev_v, ev_r, dt_s, raga_key=raga_key)
+
+                # Keep frame-level macro ribbon synchronized when Layer 2 guards reclassify
+                # vibrato holds -> NYASA or multi-swara sweeps -> STRIKE_COMPOUND.
+                if final_macro != m_state:
+                    states[g_a:g_b] = final_macro
+
                 s_c = float(np.median(ev_c[: min(3, ev_c.size)]))
                 e_c = float(np.median(ev_c[-min(3, ev_c.size) :]))
                 anchor_c = float(np.median(ev_c))
@@ -680,8 +851,8 @@ def segment_gamakas(
                     GamakaEvent(
                         voice=voice,
                         primitive_id=prim_id,
-                        macro_state=m_state,
-                        macro_key=MACRO_STATE_META[m_state]["key"],
+                        macro_state=final_macro,
+                        macro_key=MACRO_STATE_META[final_macro]["key"],
                         start_s=round(float(t[g_a]), 3),
                         end_s=round(float(t[min(n - 1, g_b - 1)] + dt_s), 3),
                         duration_s=round(dur_s, 3),
@@ -691,15 +862,18 @@ def segment_gamakas(
                         anchor_swara=cents_to_carnatic_swara(anchor_c),
                         delta_cents=round(e_c - s_c, 1),
                         excursion_cents=round(exc_c, 1),
+                        total_span_cents=round(total_span_c, 1),
                         rate_hz=round(rate_hz, 2),
-                        confidence=round(conf, 3),
+                        swaras_crossed=int(swaras_crossed),
+                        rms_pulses=int(rms_pulses),
+                        is_multi_swara=bool(is_multi_swara),
                         is_misrita=False,
+                        confidence=None,
+                        label_source=LABEL_SOURCE_HEURISTIC,
                         treatise_labels=project_all_lenses(prim_id),
                     )
                 )
 
-    # Tag secondary is_misrita compound flag whenever distinct primary macro families
-    # (Nyasa / Oscillation / Glide & Accent / Strike & Compound) chain within <= 60 ms.
     primary_macros = {
         int(MacroState.NYASA),
         int(MacroState.OSCILLATION),
@@ -734,9 +908,14 @@ def segment_gamakas(
             anchor_swara=ev.anchor_swara,
             delta_cents=ev.delta_cents,
             excursion_cents=ev.excursion_cents,
+            total_span_cents=ev.total_span_cents,
             rate_hz=ev.rate_hz,
-            confidence=ev.confidence,
+            swaras_crossed=ev.swaras_crossed,
+            rms_pulses=ev.rms_pulses,
+            is_multi_swara=ev.is_multi_swara,
             is_misrita=flag,
+            confidence=ev.confidence,
+            label_source=ev.label_source,
             treatise_labels=ev.treatise_labels,
         )
         for ev, flag in zip(raw_events, misrita_flags)
@@ -777,6 +956,7 @@ def extract_gamaka_events(
     rms: np.ndarray | None = None,
     *,
     voice: str = "vocal",
+    raga: str | None = None,
     max_jump_cents: float = 250.0,
 ) -> list[GamakaEvent]:
     """Convenience wrapper returning the fine-grained :class:`GamakaEvent` list."""
@@ -787,5 +967,6 @@ def extract_gamaka_events(
         voiced,
         rms=rms,
         voice=voice,
+        raga=raga,
         max_jump_cents=max_jump_cents,
     ).events

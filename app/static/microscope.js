@@ -364,11 +364,13 @@ class SwaraScopeWorkbench {
     this.analysisData = null;
     this.detectedTonicHz = 138.77;
     this.effectiveTonicHz = 138.77;
+    this.activeRaga = "shanmukhapriya";
     this.activeLoop = null; // { start, end }
     this.treatiseLens = "unified"; // "unified" | "ratnakara" | "dasavidha" | "ssp"
     this.currentPhraseEvents = [];
     this.selectedEventKey = null;
     this.selectedEvent = null;
+    this.clipAnnotations = new Map(); // spanKey -> latest annotation record
     this._phraseFetchTimer = null;
     this._jobPollTimer = null;
 
@@ -434,6 +436,13 @@ class SwaraScopeWorkbench {
       mixPctViolin: document.getElementById("mixPctViolin"),
       ornamentPillsRow: document.getElementById("ornamentPillsRow"),
       treatiseInspector: document.getElementById("treatiseInspector"),
+      annoVoiceSelect: document.getElementById("annoVoiceSelect"),
+      annoConfirmBtn: document.getElementById("annoConfirmBtn"),
+      annoRelabelSelect: document.getElementById("annoRelabelSelect"),
+      annoSaveBtn: document.getElementById("annoSaveBtn"),
+      annoRejectBtn: document.getElementById("annoRejectBtn"),
+      annoFeedbackText: document.getElementById("annoFeedbackText"),
+      annoCounterPill: document.getElementById("annoCounterPill"),
       ragaSelect: document.getElementById("ragaSelect"),
       analyzeModal: document.getElementById("analyzeModal"),
       ytUrlInput: document.getElementById("ytUrlInput"),
@@ -538,12 +547,30 @@ class SwaraScopeWorkbench {
       });
     });
 
-    // Raga highlight selector
+    // Raga highlight selector — triggers live raga-aware re-segmentation (< 60 ms warm)
     this.el.ragaSelect.addEventListener("change", (e) => {
-      this.swaraView.ragaKey = e.target.value;
+      const ragaVal = e.target.value;
+      this.activeRaga = ragaVal === "none" ? "chromatic" : ragaVal;
+      this.swaraView.ragaKey = ragaVal;
       this.swaraView.render();
       this.kdeView.render();
+      if (this.activeClipId) {
+        this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
+      }
     });
+
+    // Inline Active-Learning Annotation Bar actions
+    this.el.annoConfirmBtn.addEventListener("click", () => this._submitAnnotation("confirmed"));
+    this.el.annoSaveBtn.addEventListener("click", () => {
+      const chosen = this.el.annoRelabelSelect.value;
+      if (!chosen) {
+        this._flashAnnotationFeedback("Choose a label first", true);
+        return;
+      }
+      const status = chosen === "multi_swara" ? "multi_swara" : (chosen === "not_an_ornament" ? "rejected" : "relabeled");
+      this._submitAnnotation(status, chosen);
+    });
+    this.el.annoRejectBtn.addEventListener("click", () => this._submitAnnotation("rejected", "not_an_ornament"));
 
     // Vocal / Violin visibility toggles
     const toggleVocalBtn = document.getElementById("toggleVocalBtn");
@@ -738,7 +765,123 @@ class SwaraScopeWorkbench {
   }
 
   async bootstrap() {
+    await this.refreshAnnotationSummary();
     await this.refreshClips();
+  }
+
+  _spanKey(clipId, voice, startS, endS) {
+    return `${clipId}|${voice}|${Number(startS).toFixed(2)}|${Number(endS).toFixed(2)}`;
+  }
+
+  _findAnnotationForEvent(ev) {
+    if (!ev || !this.activeClipId) return null;
+    const direct = this.clipAnnotations.get(this._spanKey(this.activeClipId, ev.voice, ev.start_s, ev.end_s));
+    if (direct) return direct;
+    // Also match close spans (+/- 0.05s) in case user looped slightly wider
+    for (const rec of this.clipAnnotations.values()) {
+      if (
+        rec.voice === ev.voice &&
+        Math.abs(rec.start_s - ev.start_s) <= 0.05 &&
+        Math.abs(rec.end_s - ev.end_s) <= 0.05
+      ) {
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  async refreshAnnotationSummary() {
+    try {
+      const res = await fetch("/api/annotations/summary");
+      if (!res.ok) return;
+      const s = await res.json();
+      if (this.el.annoCounterPill) {
+        this.el.annoCounterPill.textContent = `Dataset: ${s.total || 0} verified`;
+      }
+    } catch (_) {}
+  }
+
+  async refreshClipAnnotations(clipId) {
+    this.clipAnnotations.clear();
+    if (!clipId) return;
+    try {
+      const res = await fetch(`/api/annotations?clip_id=${encodeURIComponent(clipId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      for (const rec of data.annotations || []) {
+        this.clipAnnotations.set(this._spanKey(rec.clip_id, rec.voice, rec.start_s, rec.end_s), rec);
+      }
+    } catch (_) {}
+  }
+
+  _flashAnnotationFeedback(msg, isError = false) {
+    if (!this.el.annoFeedbackText) return;
+    this.el.annoFeedbackText.textContent = msg;
+    this.el.annoFeedbackText.style.color = isError ? "#FDA4AF" : "#6EE7B7";
+    clearTimeout(this._annoFeedbackTimer);
+    this._annoFeedbackTimer = setTimeout(() => {
+      if (this.el.annoFeedbackText) this.el.annoFeedbackText.textContent = "";
+    }, 2400);
+  }
+
+  async _submitAnnotation(status, explicitTrueLabel = null) {
+    if (!this.activeClipId) return;
+    const ev = this.selectedEvent;
+    let voice = this.el.annoVoiceSelect.value || "vocal";
+    let startS, endS, predicted;
+
+    if (ev && (!this.activeLoop || Math.abs(this.activeLoop.start - Math.max(0, ev.start_s - 0.15)) < 0.05)) {
+      voice = ev.voice;
+      startS = ev.start_s;
+      endS = ev.end_s;
+      predicted = ev.primitive_id;
+    } else if (this.activeLoop && this.activeLoop.end > this.activeLoop.start) {
+      startS = this.activeLoop.start;
+      endS = this.activeLoop.end;
+      predicted = ev ? ev.primitive_id : "manual_span";
+    } else if (ev) {
+      voice = ev.voice;
+      startS = ev.start_s;
+      endS = ev.end_s;
+      predicted = ev.primitive_id;
+    } else {
+      this._flashAnnotationFeedback("Select a pill or drag a loop first", true);
+      return;
+    }
+
+    const trueLabel = explicitTrueLabel || (status === "confirmed" ? predicted : "not_an_ornament");
+
+    try {
+      const res = await fetch("/api/annotations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clip_id: this.activeClipId,
+          voice,
+          start_s: startS,
+          end_s: endS,
+          tonic_hz: this.effectiveTonicHz,
+          raga: this.activeRaga || "chromatic",
+          predicted_primitive: predicted,
+          true_label: trueLabel,
+          status,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+
+      const rec = data.annotation;
+      this.clipAnnotations.set(this._spanKey(rec.clip_id, rec.voice, rec.start_s, rec.end_s), rec);
+      if (data.summary && this.el.annoCounterPill) {
+        this.el.annoCounterPill.textContent = `Dataset: ${data.summary.total} verified`;
+      }
+      this.el.annoRelabelSelect.value = "";
+      this._renderOrnamentPills(this.currentPhraseEvents);
+      this._renderTreatiseInspector(this.selectedEvent);
+      this._flashAnnotationFeedback(`Saved (${status}: ${trueLabel})`);
+    } catch (err) {
+      this._flashAnnotationFeedback(`Error: ${err.message || err}`, true);
+    }
   }
 
   async refreshClips(selectClipId = null) {
@@ -769,7 +912,7 @@ class SwaraScopeWorkbench {
     }
   }
 
-  async loadClip(clipId, tonicOverrideHz = null, preserveViewport = false) {
+  async loadClip(clipId, tonicOverrideHz = null, preserveViewport = false, ragaOverride = null) {
     this.activeClipId = clipId;
     if (!preserveViewport) {
       this.el.statusOverlay.textContent = "Loading dual-voice contour & KDE…";
@@ -777,7 +920,10 @@ class SwaraScopeWorkbench {
     }
 
     try {
-      const qs = tonicOverrideHz ? `?tonic_hz=${encodeURIComponent(tonicOverrideHz.toFixed(4))}` : "";
+      const params = new URLSearchParams();
+      if (tonicOverrideHz) params.set("tonic_hz", tonicOverrideHz.toFixed(4));
+      if (ragaOverride) params.set("raga", ragaOverride);
+      const qs = params.toString() ? `?${params.toString()}` : "";
       const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}/analysis${qs}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const analysis = await res.json();
@@ -785,6 +931,7 @@ class SwaraScopeWorkbench {
 
       this.detectedTonicHz = analysis.tonic.detected_hz;
       this.effectiveTonicHz = analysis.tonic.effective_hz;
+      this.activeRaga = analysis.raga || "chromatic";
       this.el.shrutiHzInput.value = this.effectiveTonicHz.toFixed(2);
       const off = analysis.tonic.cent_offset_from_12tet;
       this.el.shrutiKattaiBadge.textContent =
@@ -794,10 +941,12 @@ class SwaraScopeWorkbench {
       this.el.violinCovLabel.textContent = `${analysis.violin.voiced_pct.toFixed(0)}%`;
       this.el.durationLabel.textContent = fmtClock(analysis.duration_s);
 
-      // Auto-highlight Shanmukhapriya when opening the reference Shanmukhapriya concert
-      if (!preserveViewport && analysis.title.toLowerCase().includes("shanmukhapriya")) {
-        this.el.ragaSelect.value = "shanmukhapriya";
-        this.swaraView.ragaKey = "shanmukhapriya";
+      // Sync Raga Highlight dropdown with clip's active raga on initial load
+      if (!preserveViewport) {
+        const uiRaga = this.activeRaga === "chromatic" ? "none" : this.activeRaga;
+        this.el.ragaSelect.value = uiRaga;
+        this.swaraView.ragaKey = uiRaga;
+        await this.refreshClipAnnotations(clipId);
       }
 
       this.swaraView.setData(analysis, preserveViewport);
@@ -833,7 +982,7 @@ class SwaraScopeWorkbench {
 
   async applyLiveTonic(targetHz) {
     if (!this.activeClipId) return;
-    await this.loadClip(this.activeClipId, targetHz, true);
+    await this.loadClip(this.activeClipId, targetHz, true, this.activeRaga);
   }
 
   _updateLoopBadge(startS, endS) {
@@ -889,6 +1038,7 @@ class SwaraScopeWorkbench {
             start_s: startS,
             end_s: endS,
             tonic_hz: this.effectiveTonicHz,
+            raga: this.activeRaga || "chromatic",
           }),
         }
       );
@@ -993,13 +1143,16 @@ class SwaraScopeWorkbench {
         ? `<span class="pill-dim">${proj.text}</span>`
         : `<span>${proj.text}</span>`;
       const misritaHtml = ev.is_misrita ? `<span class="pill-misrita">M</span>` : "";
+      const verifiedRec = this._findAnnotationForEvent(ev);
+      const verifiedHtml = verifiedRec ? `<span class="pill-verified" title="Verified: ${verifiedRec.true_label}">✓</span>` : "";
 
       btn.innerHTML =
         `<i class="pill-dot" style="background:${mInfo.hex}"></i>` +
         `<span class="pill-voice ${ev.voice}">${vTag}</span>` +
         `${labelHtml}` +
         `<span style="color:#94A3B8">· ${this._formatPillMeta(ev)}</span>` +
-        misritaHtml;
+        misritaHtml +
+        verifiedHtml;
 
       btn.addEventListener("click", () => this._selectOrnamentEvent(ev));
       row.appendChild(btn);
@@ -1009,6 +1162,9 @@ class SwaraScopeWorkbench {
   _selectOrnamentEvent(ev) {
     this.selectedEvent = ev;
     this.selectedEventKey = this._eventKey(ev);
+    if (this.el.annoVoiceSelect) {
+      this.el.annoVoiceSelect.value = ev.voice;
+    }
     this._renderOrnamentPills(this.currentPhraseEvents);
     this._renderTreatiseInspector(ev);
 
@@ -1025,7 +1181,7 @@ class SwaraScopeWorkbench {
     const box = this.el.treatiseInspector;
     if (!box) return;
     if (!ev) {
-      box.innerHTML = `<span class="insp-placeholder">Click any ornament pill to loop &amp; inspect cross-treatise nomenclature</span>`;
+      box.innerHTML = `<span class="insp-placeholder">Click any ornament pill or drag a loop to inspect &amp; verify</span>`;
       return;
     }
 
@@ -1033,17 +1189,23 @@ class SwaraScopeWorkbench {
     const lbls = ev.treatise_labels || {};
     const voiceLabel = ev.voice === "vocal" ? "Vocal" : "Violin";
     const voiceColor = ev.voice === "vocal" ? "#F5B041" : "#38BDF8";
+    const verifiedRec = this._findAnnotationForEvent(ev);
 
-    const physBits = [
-      `${ev.anchor_swara} (${ev.anchor_cents.toFixed(0)}¢)`,
-      `${ev.duration_s.toFixed(2)}s`,
-    ];
-    if (ev.rate_hz > 0) physBits.push(`${ev.rate_hz.toFixed(2)} Hz`);
-    if (ev.excursion_cents > 0) physBits.push(`${ev.excursion_cents.toFixed(0)}¢ exc`);
-    if (Math.abs(ev.delta_cents) >= 35) {
-      physBits.push(`Δ ${ev.delta_cents >= 0 ? "+" : ""}${ev.delta_cents.toFixed(0)}¢`);
+    const physBits = [];
+    if (ev.swaras_crossed !== undefined && ev.swaras_crossed > 0) {
+      physBits.push(`${ev.swaras_crossed} swara${ev.swaras_crossed === 1 ? "" : "s"}`);
     }
-    physBits.push(`conf ${(ev.confidence * 100).toFixed(0)}%`);
+    const spanC = ev.total_span_cents !== undefined ? ev.total_span_cents : ev.excursion_cents;
+    if (spanC > 0) physBits.push(`${Math.round(spanC)}¢`);
+    if (ev.rate_hz > 0) physBits.push(`${ev.rate_hz.toFixed(1)} Hz`);
+    if (Math.abs(ev.delta_cents) >= 45) {
+      physBits.push(`Δ ${ev.delta_cents >= 0 ? "+" : ""}${Math.round(ev.delta_cents)}¢`);
+    }
+    physBits.push(`${ev.duration_s.toFixed(2)}s`);
+
+    const sourceBadge = verifiedRec
+      ? `<span class="insp-source-badge verified">Verified ✓ (${verifiedRec.true_label})</span>`
+      : `<span class="insp-source-badge">Heuristic v0.2.1</span>`;
 
     const chip = (name, val) => {
       if (val) {
@@ -1059,6 +1221,7 @@ class SwaraScopeWorkbench {
         `<span style="color:${voiceColor};font-weight:700">${voiceLabel}</span>` +
         `<span style="color:${mInfo.hex};font-weight:700">${lbls.unified || ev.primitive_id}</span>` +
         `<span style="color:#94A3B8">${physBits.join(" · ")}</span>` +
+        sourceBadge +
         misritaBadge +
       `</div>` +
       `<div class="insp-treatises">` +

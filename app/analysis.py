@@ -24,6 +24,9 @@ from core.gamaka import (
     analyze_kampita,
     compute_pitch_kinematics,
     compute_shadowing_lag,
+    extract_span_features,
+    infer_raga_from_text,
+    normalize_raga_key,
     segment_gamakas,
     summarize_macro_states,
 )
@@ -487,9 +490,20 @@ def find_default_phrase_window(
 
 
 # In-memory memoization of clip-level gamaka segmentation keyed by
-# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz) for < 50 ms warm API calls.
-_SEGMENTATION_CACHE: dict[tuple[str, str, int, float], tuple[GamakaSegmentationResult, GamakaSegmentationResult]] = {}
-_SEGMENTATION_CACHE_MAX = 32
+# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz, raga_key) for < 60 ms warm API calls.
+_SEGMENTATION_CACHE: dict[tuple[str, str, int, float, str], tuple[GamakaSegmentationResult, GamakaSegmentationResult]] = {}
+_SEGMENTATION_CACHE_MAX = 48
+
+
+def resolve_clip_raga(meta: dict[str, Any], clip_id: str, requested_raga: str | None = None) -> str:
+    """Resolve effective raga key from explicit request, metadata, or inferred clip title."""
+    if requested_raga is not None and requested_raga.strip() != "":
+        return normalize_raga_key(requested_raga)
+    meta_raga = (meta.get("source") or {}).get("raga") or meta.get("raga")
+    if meta_raga:
+        return normalize_raga_key(str(meta_raga))
+    title, _ = _build_clip_title(meta, clip_id)
+    return infer_raga_from_text(title)
 
 
 def get_cached_clip_segmentation(
@@ -506,11 +520,13 @@ def get_cached_clip_segmentation(
     violin_voiced: np.ndarray,
     violin_rms: np.ndarray,
     eff_tonic_hz: float,
+    raga_key: str = "chromatic",
 ) -> tuple[GamakaSegmentationResult, GamakaSegmentationResult]:
-    """Compute or retrieve cached Vocal + Violin two-tier gamaka segmentation."""
+    """Compute or retrieve cached Vocal + Violin two-tier raga-aware gamaka segmentation."""
     parquet_path = cache_dir / clip_id / "pitch_curves.parquet"
     mtime_ns = parquet_path.stat().st_mtime_ns if parquet_path.is_file() else 0
-    cache_key = (str(cache_dir.resolve()), clip_id, mtime_ns, round(float(eff_tonic_hz), 4))
+    norm_raga = normalize_raga_key(raga_key)
+    cache_key = (str(cache_dir.resolve()), clip_id, mtime_ns, round(float(eff_tonic_hz), 4), norm_raga)
 
     cached = _SEGMENTATION_CACHE.get(cache_key)
     if cached is not None:
@@ -524,6 +540,7 @@ def get_cached_clip_segmentation(
         vocal_voiced,
         rms=vocal_rms,
         voice="vocal",
+        raga=norm_raga,
     )
     violin_seg = segment_gamakas(
         times,
@@ -532,6 +549,7 @@ def get_cached_clip_segmentation(
         violin_voiced,
         rms=violin_rms,
         voice="violin",
+        raga=norm_raga,
     )
 
     if len(_SEGMENTATION_CACHE) >= _SEGMENTATION_CACHE_MAX:
@@ -540,11 +558,54 @@ def get_cached_clip_segmentation(
     return vocal_seg, violin_seg
 
 
+def compute_span_features_for_clip(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    voice: str,
+    start_s: float,
+    end_s: float,
+    tonic_hz: float | None = None,
+    raga: str | None = None,
+) -> tuple[dict[str, float], float, str]:
+    """Extract standardized 25-feature tabular vector for an annotated span on a cached clip."""
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
+
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    eff_raga = resolve_clip_raga(meta, clip_id, raga)
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    n_frames = times.shape[0]
+    dt_s = float(np.median(np.diff(times))) if n_frames >= 2 else 0.01
+
+    v_key = "violin" if voice.lower() == "violin" else "vocal"
+    raw_c = df[f"{v_key}_cents"].to_numpy(dtype=np.float64)
+    cents, eff_tonic_hz = _apply_tonic_shift(raw_c, base_tonic_hz, tonic_hz)
+    voiced = df[f"{v_key}_voiced"].to_numpy(dtype=bool) & np.isfinite(cents)
+    vel_col = f"{v_key}_velocity_cps"
+    dc_dt = df[vel_col].to_numpy(dtype=np.float64) if vel_col in df.columns else np.zeros(n_frames, dtype=np.float64)
+    rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, v_key), n_frames, hop_s=dt_s)
+
+    feats = extract_span_features(
+        times,
+        cents,
+        dc_dt,
+        voiced,
+        rms,
+        start_s,
+        end_s,
+        raga=eff_raga,
+    )
+    return feats, eff_tonic_hz, eff_raga
+
+
 def build_clip_analysis_payload(
     cache_dir: Path,
     clip_id: str,
     *,
     tonic_hz: float | None = None,
+    raga: str | None = None,
     max_points: int | None = None,
 ) -> dict[str, Any]:
     """Build full clip analysis payload for the Swara-Canvas & Intonation Fingerprint."""
@@ -594,7 +655,8 @@ def build_clip_analysis_payload(
     vocal_conf = compute_voicing_confidence(vocal_voiced, vocal_rms)
     violin_conf = compute_voicing_confidence(violin_voiced, violin_rms)
 
-    # Two-tier Viterbi + fine-grained gamaka segmentation (cached by clip_id + tonic_hz)
+    # Two-tier raga-aware Viterbi + fine-grained gamaka segmentation (cached by clip_id + tonic_hz + raga)
+    eff_raga = resolve_clip_raga(meta, clip_id, raga)
     vocal_seg, violin_seg = get_cached_clip_segmentation(
         cache_dir,
         clip_id,
@@ -608,6 +670,7 @@ def build_clip_analysis_payload(
         violin_voiced=violin_voiced,
         violin_rms=violin_rms,
         eff_tonic_hz=eff_tonic_hz,
+        raga_key=eff_raga,
     )
     merged_events = sorted(
         [ev.to_dict() for ev in vocal_seg.events] + [ev.to_dict() for ev in violin_seg.events],
@@ -644,6 +707,7 @@ def build_clip_analysis_payload(
         "clip_id": clip_id,
         "title": title,
         "slice_label": slice_label,
+        "raga": eff_raga,
         "duration_s": float((meta.get("source") or {}).get("duration_s") or (times[-1] if n_frames else 0.0)),
         "dt_s": round(dt_s * stride, 5),
         "frames": int(times[sl].shape[0]),
@@ -763,6 +827,7 @@ def compute_phrase_metrics_payload(
     end_s: float,
     *,
     tonic_hz: float | None = None,
+    raga: str | None = None,
 ) -> dict[str, Any]:
     """Compute exact Gamaka Microscope & Shadowing diagnostics on ``[start_s, end_s]``."""
     if end_s <= start_s:
@@ -773,6 +838,7 @@ def compute_phrase_metrics_payload(
     df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
 
     base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    eff_raga = resolve_clip_raga(meta, clip_id, raga)
     times = df["time_s"].to_numpy(dtype=np.float64)
     n_frames = times.shape[0]
     dt_s = float(np.median(np.diff(times))) if n_frames >= 2 else 0.01
@@ -810,6 +876,7 @@ def compute_phrase_metrics_payload(
         violin_voiced=full_violin_v,
         violin_rms=violin_rms,
         eff_tonic_hz=eff_tonic_hz,
+        raga_key=eff_raga,
     )
 
     phrase_gamaka_summary = {
@@ -854,6 +921,7 @@ def compute_phrase_metrics_payload(
 
     return {
         "clip_id": clip_id,
+        "raga": eff_raga,
         "start_s": round(float(start_s), 3),
         "end_s": round(float(end_s), 3),
         "duration_s": round(float(end_s - start_s), 3),

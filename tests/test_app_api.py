@@ -88,7 +88,11 @@ def fixture_cache_and_client(tmp_path_factory: pytest.TempPathFactory) -> tuple[
         },
     )
 
-    app = create_app(cache_dir=cache_root, model_dir=cache_root / "models")
+    app = create_app(
+        cache_dir=cache_root,
+        model_dir=cache_root / "models",
+        annotations_path=cache_root / "annotations.jsonl",
+    )
     client = TestClient(app)
     return cache_root, run_key, client
 
@@ -100,7 +104,7 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.2.0" in res.text
+    assert "v0.2.1" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
     assert "phaseCanvas" in res.text
@@ -109,6 +113,7 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert "Ratnakara" in res.text
     assert "Dasavidha" in res.text
     assert "ornamentPillsRow" in res.text
+    assert "annotationBar" in res.text
 
     tax_res = client.get("/api/taxonomy")
     assert tax_res.status_code == 200
@@ -205,9 +210,16 @@ def test_list_clips_and_analysis_with_live_tonic_nudge(
     assert len(base["violin_states"]) == 401
     assert "vocal" in base["gamaka_summary"] and "violin" in base["gamaka_summary"]
     assert len(base["gamaka_events"]) >= 2
-    assert {"primitive_id", "macro_state", "treatise_labels", "is_misrita"}.issubset(
+    assert {"primitive_id", "macro_state", "treatise_labels", "is_misrita", "swaras_crossed", "total_span_cents", "label_source"}.issubset(
         base["gamaka_events"][0].keys()
     )
+    assert base["gamaka_events"][0]["confidence"] is None
+    assert base["raga"] == "shanmukhapriya"
+
+    # Explicit ?raga=thodi query parameter
+    res_thodi = client.get(f"/api/clips/{clip_id}/analysis", params={"raga": "thodi"})
+    assert res_thodi.status_code == 200
+    assert res_thodi.json()["raga"] == "thodi"
 
     # Live shruti nudge (+100 cents higher tonic => cents should shift by -100 cents)
     nudged_tonic_hz = FIXTURE_TONIC_HZ * (2.0 ** (100.0 / 1200.0))
@@ -302,6 +314,91 @@ def test_audio_streaming_and_http_range_206(fixture_cache_and_client: tuple[Path
 
     # Invalid stem -> 404
     assert client.get(f"/api/clips/{clip_id}/audio/mridangam").status_code == 404
+
+
+def test_annotations_store_endpoints_and_deduplication(
+    fixture_cache_and_client: tuple[Path, str, TestClient],
+) -> None:
+    cache_root, clip_id, client = fixture_cache_and_client
+
+    # Initial empty state
+    r_empty = client.get("/api/annotations/summary")
+    assert r_empty.status_code == 200
+    assert r_empty.json()["total"] == 0
+
+    # Save first confirmed annotation
+    r1 = client.post(
+        "/api/annotations",
+        json={
+            "clip_id": clip_id,
+            "voice": "vocal",
+            "start_s": 0.5,
+            "end_s": 2.0,
+            "tonic_hz": FIXTURE_TONIC_HZ,
+            "raga": "shanmukhapriya",
+            "predicted_primitive": "kampita",
+            "true_label": "kampita",
+            "status": "confirmed",
+            "notes": "clean kampita",
+        },
+    )
+    assert r1.status_code == 201
+    p1 = r1.json()
+    assert p1["annotation"]["status"] == "confirmed"
+    assert len(p1["annotation"]["features"]) == 25
+    assert all(math.isfinite(v) for v in p1["annotation"]["features"].values())
+    assert p1["summary"]["total"] == 1
+    assert p1["summary"]["agreement_rate"] == 1.0
+
+    # Relabel the exact same span -> latest verdict wins on deduplication
+    r2 = client.post(
+        "/api/annotations",
+        json={
+            "clip_id": clip_id,
+            "voice": "vocal",
+            "start_s": 0.5,
+            "end_s": 2.0,
+            "tonic_hz": FIXTURE_TONIC_HZ,
+            "raga": "shanmukhapriya",
+            "predicted_primitive": "kampita",
+            "true_label": "vali_kurula",
+            "status": "relabeled",
+        },
+    )
+    assert r2.status_code == 201
+
+    # Add a second distinct span (confirmed)
+    r3 = client.post(
+        "/api/annotations",
+        json={
+            "clip_id": clip_id,
+            "voice": "violin",
+            "start_s": 0.6,
+            "end_s": 2.1,
+            "tonic_hz": FIXTURE_TONIC_HZ,
+            "raga": "shanmukhapriya",
+            "predicted_primitive": "kampita",
+            "true_label": "kampita",
+            "status": "confirmed",
+        },
+    )
+    assert r3.status_code == 201
+
+    r_list = client.get("/api/annotations", params={"clip_id": clip_id})
+    assert r_list.status_code == 200
+    data = r_list.json()
+    assert data["total"] == 2
+    assert data["confirmed"] == 1
+    assert data["relabeled"] == 1
+
+    r_sum = client.get("/api/annotations/summary")
+    assert r_sum.status_code == 200
+    summ = r_sum.json()
+    assert summ["total"] == 2
+    assert summ["agreement_rate"] == pytest.approx(0.5)
+    assert summ["confusion_matrix"]["kampita"]["kampita"] == 1
+    assert summ["confusion_matrix"]["kampita"]["vali_kurula"] == 1
+    assert (cache_root / "annotations.jsonl").is_file()
 
 
 def test_analyze_validation_and_missing_job(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
