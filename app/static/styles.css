@@ -422,38 +422,83 @@ body {
 
 .kde-header {
   position: absolute;
-  top: 5px;
-  left: 10px;
-  right: 10px;
+  top: 4px;
+  left: 8px;
+  right: 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   pointer-events: none;
-  z-index: 4;
+  z-index: 6;
+}
+
+.kde-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .kde-title {
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: 10px;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .kde-badge {
   font-family: var(--font-mono);
-  font-size: 10px;
-  padding: 1px 6px;
+  font-size: 9.5px;
+  padding: 1px 5px;
   border-radius: 4px;
   background: rgba(56, 189, 248, 0.14);
   color: var(--violin-cyan);
   border: 1px solid rgba(56, 189, 248, 0.35);
+  white-space: nowrap;
 }
 
 .kde-badge.loop-active {
   background: rgba(245, 176, 65, 0.16);
   color: var(--vocal-gold);
   border-color: rgba(245, 176, 65, 0.45);
+}
+
+.mini-segmented {
+  display: inline-flex;
+  align-items: center;
+  background: rgba(11, 14, 20, 0.88);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 1.5px;
+  gap: 1.5px;
+  pointer-events: auto;
+  flex-shrink: 0;
+}
+
+.mini-seg-btn {
+  background: transparent;
+  color: var(--text-muted);
+  border: none;
+  border-radius: 3.5px;
+  padding: 2px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.12s ease;
+  white-space: nowrap;
+}
+
+.mini-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.mini-seg-btn.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--border-bright);
 }
 
 .hover-hud {
@@ -606,7 +651,15 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin-bottom: 6px;
+}
+
+.panel-title-wrap {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .panel-title {
@@ -614,6 +667,7 @@ body {
   font-weight: 700;
   color: var(--text-primary);
   letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 
 .panel-subtitle {
@@ -621,12 +675,16 @@ body {
   font-size: 10.5px;
   color: var(--text-muted);
   margin-left: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.phase-legend {
+.phase-controls {
   display: flex;
-  gap: 10px;
-  font-size: 10.5px;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .legend-item {

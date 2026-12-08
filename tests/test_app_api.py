@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from app.analysis import FOLDED_KDE_GRID_CENTS, compute_folded_kde, compute_folded_kde_payload
 from app.main import REPO_ROOT, create_app
 from core.cache import CacheStore, compute_run_key
 from core.gamaka import compute_pitch_kinematics
@@ -99,14 +100,60 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
+    assert "v0.1.2" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
     assert "phaseCanvas" in res.text
+    assert "Folded 1-Oct" in res.text
+    assert "Fold Oct" in res.text
 
-    for asset in ("styles.css", "canvas.js", "audio.js", "microscope.js"):
+    for asset in ("styles.css", "canvas.js", "audio.js", "microscope.js", "favicon.svg"):
         asset_res = client.get(f"/static/{asset}")
         assert asset_res.status_code == 200, f"Static asset {asset} failed with {asset_res.status_code}"
         assert len(asset_res.content) > 100
+
+    fav_res = client.get("/favicon.ico")
+    assert fav_res.status_code == 200
+    assert "svg" in fav_res.headers["content-type"]
+    assert b"<svg" in fav_res.content
+
+
+def test_folded_kde_periodic_boundary_wrap() -> None:
+    """Periodic folded KDE wraps cleanly across 0c/1200c without edge density drop-off."""
+    # Place equal-weight clusters at 0c (straddling -6c..+6c & 1194c..1206c) and at 600c
+    rng = np.random.default_rng(42)
+    sa_cluster = np.concatenate(
+        [
+            rng.normal(0.0, 5.0, size=200),
+            rng.normal(1200.0, 5.0, size=200),
+            rng.normal(2400.0, 5.0, size=200),
+        ]
+    )
+    ma_cluster = rng.normal(600.0, 5.0, size=600)
+    cents = np.concatenate([sa_cluster, ma_cluster])
+    voiced = np.ones_like(cents, dtype=bool)
+
+    density = compute_folded_kde(cents, voiced, sigma_cents=12.0)
+    assert density.shape == FOLDED_KDE_GRID_CENTS.shape
+    assert density.shape[0] == 241
+    assert density[0] == pytest.approx(density[-1], abs=1e-9)
+
+    mid_idx = int(np.argmin(np.abs(FOLDED_KDE_GRID_CENTS - 600.0)))
+    # Periodic boundary at 0c/1200c must retain full peak height comparable to interior 600c peak
+    assert density[0] >= 0.92 * density[mid_idx], (
+        f"Periodic edge drop-off detected: density[0]={density[0]:.4f} vs density[600]={density[mid_idx]:.4f}"
+    )
+    assert density[-1] >= 0.92 * density[mid_idx]
+
+    # Verify circular swara_peaks delta_cents around tonic S (0c/1200c wrap)
+    v_cents = np.full(120, -3.0)  # wraps to 1197c
+    a_cents = np.full(120, 1204.0)  # wraps to +4c
+    folded = compute_folded_kde_payload(v_cents, np.ones(120, dtype=bool), a_cents, np.ones(120, dtype=bool))
+    sa_peaks = [p for p in folded["swara_peaks"] if p["swara"] == "S"]
+    assert len(sa_peaks) == 1
+    assert sa_peaks[0]["vocal_offset_cents"] == pytest.approx(-3.0, abs=1.0)
+    assert sa_peaks[0]["violin_offset_cents"] == pytest.approx(4.0, abs=1.0)
+    assert sa_peaks[0]["delta_cents"] == pytest.approx(7.0, abs=1.5)
 
 
 def test_list_clips_and_analysis_with_live_tonic_nudge(
@@ -120,6 +167,7 @@ def test_list_clips_and_analysis_with_live_tonic_nudge(
     assert payload["count"] == 1
     clip = payload["clips"][0]
     assert clip["clip_id"] == clip_id
+    assert clip["display_label"].startswith("[00:28–00:32]")
     assert clip["kattai"] == "1.5 kattai (C#)"
     assert clip["duration_s"] == pytest.approx(4.0)
 
@@ -133,6 +181,15 @@ def test_list_clips_and_analysis_with_live_tonic_nudge(
     assert len(base["vocal"]["confidence"]) == 401
     assert len(base["kde"]["grid_cents"]) == len(base["kde"]["vocal_density"])
     assert max(base["kde"]["vocal_density"]) == pytest.approx(1.0, abs=1e-3)
+    assert "folded_kde" in base
+    fk = base["folded_kde"]
+    assert len(fk["grid_cents"]) == 241
+    assert fk["grid_cents"][0] == 0.0 and fk["grid_cents"][-1] == 1200.0
+    assert len(fk["vocal_density"]) == 241 and len(fk["violin_density"]) == 241
+    assert len(fk["swara_peaks"]) >= 1
+    assert {"swara", "nominal_cents", "vocal_peak_cents", "violin_peak_cents", "delta_cents"}.issubset(
+        fk["swara_peaks"][0].keys()
+    )
 
     # Live shruti nudge (+100 cents higher tonic => cents should shift by -100 cents)
     nudged_tonic_hz = FIXTURE_TONIC_HZ * (2.0 ** (100.0 / 1200.0))
@@ -172,6 +229,9 @@ def test_phrase_metrics_endpoint(fixture_cache_and_client: tuple[Path, str, Test
     assert len(m["vocal"]["phase_portrait"]) > 50
     assert {"t", "c", "dc_dt"}.issubset(m["vocal"]["phase_portrait"][0].keys())
     assert len(m["kde"]["vocal_density"]) == len(m["kde"]["grid_cents"])
+    assert "folded_kde" in m
+    assert len(m["folded_kde"]["grid_cents"]) == 241
+    assert len(m["folded_kde"]["swara_peaks"]) >= 1
     assert m["shadowing"]["lag_ms"] == pytest.approx(250.0, abs=25.0)
 
     # Invalid window returns 422

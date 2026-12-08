@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SwaraScope — Dual-Voice Microtonal Pitch &amp; Gamaka Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -20,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.1</span>
+          <span class="brand-badge">v0.1.2</span>
         </div>
       </div>
 
@@ -104,10 +105,17 @@
 
       <div class="kde-pane" id="kdePane">
         <div class="kde-header">
-          <span class="kde-title">Intonation Fingerprint</span>
-          <span id="kdeModeBadge" class="kde-badge">Full Clip KDE</span>
+          <div class="kde-header-left">
+            <span class="kde-title">Intonation</span>
+            <span id="kdeModeBadge" class="kde-badge">Full Clip</span>
+          </div>
+          <div class="mini-segmented" role="group" aria-label="KDE view mode">
+            <button id="kdeViewSyncedBtn" class="mini-seg-btn active" type="button" data-kde-view="synced">Synced</button>
+            <button id="kdeViewFoldedBtn" class="mini-seg-btn" type="button" data-kde-view="folded">Folded 1-Oct</button>
+          </div>
         </div>
         <canvas id="kdeCanvas"></canvas>
+        <div id="kdeHoverHud" class="hover-hud hidden"></div>
       </div>
     </main>
 
@@ -167,13 +175,20 @@
     <section class="microscope-dock" aria-label="Gamaka Microscope and Shadowing Diagnostics">
       <div class="phase-panel">
         <div class="panel-header">
-          <div>
-            <span class="panel-title">Gamaka Microscope · Pitch-Velocity Phase Portrait</span>
+          <div class="panel-title-wrap">
+            <span class="panel-title">Gamaka Microscope</span>
             <span id="phraseWindowLabel" class="panel-subtitle">Phrase: --</span>
           </div>
-          <div class="phase-legend">
-            <span class="legend-item vocal"><i class="swatch"></i>Vocal</span>
-            <span class="legend-item violin"><i class="swatch"></i>Violin</span>
+          <div class="phase-controls">
+            <div class="mini-segmented" role="group" aria-label="Phase portrait voice filter">
+              <button class="mini-seg-btn active" type="button" data-phase-voice="both">Both</button>
+              <button class="mini-seg-btn" type="button" data-phase-voice="vocal">Vocal</button>
+              <button class="mini-seg-btn" type="button" data-phase-voice="violin">Violin</button>
+            </div>
+            <div class="mini-segmented" role="group" aria-label="Phase portrait octave mode">
+              <button class="mini-seg-btn active" type="button" data-phase-register="abs">Abs</button>
+              <button class="mini-seg-btn" type="button" data-phase-register="fold">Fold Oct</button>
+            </div>
           </div>
         </div>
         <div class="phase-canvas-wrap">

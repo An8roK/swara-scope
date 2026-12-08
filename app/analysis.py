@@ -23,18 +23,45 @@ from core.gamaka import (
     compute_pitch_kinematics,
     compute_shadowing_lag,
 )
-from core.ingest import format_timestamp
 from core.pitch import hz_to_note_and_kattai
 
 # Known reference concert titles for clean display in the Clip Drawer
 _KNOWN_YOUTUBE_TITLES: dict[str, str] = {
-    "-MJ06Vu688k": "Abhishek Raghuram + Akkarai Subhalakshmi — Raga Shanmukhapriya",
+    "-MJ06Vu688k": "Abhishek Raghuram — Raga Shanmukhapriya",
 }
 
 KDE_MIN_CENTS = -600.0
 KDE_MAX_CENTS = 2400.0
 KDE_STEP_CENTS = 5.0
 KDE_GRID_CENTS = np.arange(KDE_MIN_CENTS, KDE_MAX_CENTS + 1e-6, KDE_STEP_CENTS, dtype=np.float64)
+
+FOLDED_KDE_STEP_CENTS = 5.0
+FOLDED_KDE_GRID_CENTS = np.arange(0.0, 1200.0 + 1e-6, FOLDED_KDE_STEP_CENTS, dtype=np.float64)
+
+_SWARA_12_BINS: tuple[tuple[str, float], ...] = (
+    ("S", 0.0),
+    ("R1", 100.0),
+    ("R2", 200.0),
+    ("G2", 300.0),
+    ("G3", 400.0),
+    ("M1", 500.0),
+    ("M2", 600.0),
+    ("P", 700.0),
+    ("D1", 800.0),
+    ("D2", 900.0),
+    ("N2", 1000.0),
+    ("N3", 1100.0),
+)
+
+
+def _format_short_ts(seconds: float) -> str:
+    """Format seconds concisely as ``MM:SS`` (or ``H:MM:SS`` when >= 1 hour)."""
+    total_s = max(0, int(round(seconds)))
+    hours, rem = divmod(total_s, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
 
 
 def _extract_youtube_id(url: str | None) -> str | None:
@@ -58,10 +85,10 @@ def _build_clip_title(meta: dict[str, Any], clip_id: str) -> tuple[str, str]:
     end_s = source.get("end_s")
 
     if start_s is not None and end_s is not None:
-        slice_label = f"{format_timestamp(float(start_s))}–{format_timestamp(float(end_s))}"
+        slice_label = f"{_format_short_ts(float(start_s))}–{_format_short_ts(float(end_s))}"
     else:
         dur = float(source.get("duration_s") or 0.0)
-        slice_label = f"00:00:00–{format_timestamp(dur)}"
+        slice_label = f"00:00–{_format_short_ts(dur)}"
 
     vid = _extract_youtube_id(url)
     if vid and vid in _KNOWN_YOUTUBE_TITLES:
@@ -109,7 +136,7 @@ def list_cached_clips(cache_dir: Path) -> list[dict[str, Any]]:
                 "clip_id": clip_id,
                 "title": title,
                 "slice_label": slice_label,
-                "display_label": f"{title} [{slice_label}]",
+                "display_label": f"[{slice_label}] {title}",
                 "url": source.get("url"),
                 "wav": source.get("wav"),
                 "start_s": source.get("start_s"),
@@ -244,6 +271,144 @@ def compute_kde_curve(
     return sampled
 
 
+def compute_folded_kde(
+    cents_array: np.ndarray,
+    voiced_mask: np.ndarray,
+    *,
+    sigma_cents: float = 12.0,
+    grid_cents: np.ndarray = FOLDED_KDE_GRID_CENTS,
+) -> np.ndarray:
+    """Compute a periodic octave-folded (``mod 1200c``) Gaussian KDE on ``[0, 1200]`` cents.
+
+    Pads samples circularly across the ``0c``/``1200c`` wrap boundary (±120c)
+    before Gaussian smoothing so tonic ``S`` peaks never suffer edge drop-off.
+    """
+    c = np.asarray(cents_array, dtype=np.float64)
+    v = np.asarray(voiced_mask, dtype=bool) & np.isfinite(c)
+    valid = c[v]
+    if valid.size == 0:
+        return np.zeros_like(grid_cents, dtype=np.float64)
+
+    folded = np.mod(valid, 1200.0)
+
+    # Tile wrap-boundary samples (+/-120c) across 0c and 1200c before 1-cent histogramming
+    pad_c = 120.0
+    left_wrap = folded[folded >= (1200.0 - pad_c)] - 1200.0
+    right_wrap = folded[folded <= pad_c] + 1200.0
+    extended = np.concatenate([left_wrap, folded, right_wrap])
+
+    lo = -pad_c
+    hi = 1200.0 + pad_c
+    fine_bins = int(round(hi - lo))
+    hist, edges = np.histogram(extended, bins=fine_bins, range=(lo, hi))
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    smoothed = gaussian_filter1d(hist.astype(np.float64), sigma=float(sigma_cents), mode="nearest")
+
+    sampled = np.interp(grid_cents, centers, smoothed, left=0.0, right=0.0)
+    # Enforce exact periodic closure at 0c and 1200c
+    edge_val = 0.5 * (sampled[0] + sampled[-1])
+    sampled[0] = edge_val
+    sampled[-1] = edge_val
+
+    peak = float(np.max(sampled))
+    if peak > 1e-12:
+        sampled = sampled / peak
+    return sampled
+
+
+def _find_local_circular_peak(
+    density: np.ndarray,
+    grid_cents: np.ndarray,
+    nominal_cents: float,
+    half_window_cents: float = 45.0,
+    min_density: float = 0.08,
+) -> tuple[float | None, float | None]:
+    """Locate the sub-bin KDE peak within ``nominal_cents +/- half_window_cents`` (mod 1200c)."""
+    # Exclude duplicate endpoint 1200c (identical to 0c) when computing circular distances
+    g = grid_cents[:-1]
+    d = density[:-1]
+    n = g.size
+    if n < 3:
+        return None, None
+
+    # Shortest signed circular offset in [-600, +600)
+    rel = ((g - nominal_cents + 600.0) % 1200.0) - 600.0
+    in_win = np.abs(rel) <= half_window_cents
+    if not np.any(in_win):
+        return None, None
+
+    idxs = np.flatnonzero(in_win)
+    # Prefer true local maxima inside the bin so sloping skirts of a loud adjacent
+    # swara (e.g. P's skirt entering D1 at -45c) do not emit fake boundary peaks.
+    local_max_idxs = [
+        int(i)
+        for i in idxs
+        if d[i] >= d[(i - 1) % n] and d[i] >= d[(i + 1) % n] and d[i] >= min_density
+    ]
+    if not local_max_idxs:
+        return None, None
+
+    local_best = max(local_max_idxs, key=lambda i: float(d[i]))
+    peak_val = float(d[local_best])
+
+    # Parabolic sub-bin refinement using circular neighbors
+    y0 = float(d[(local_best - 1) % n])
+    y1 = peak_val
+    y2 = float(d[(local_best + 1) % n])
+    denom = y0 - 2.0 * y1 + y2
+    step = float(grid_cents[1] - grid_cents[0])
+    delta_bins = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
+    delta_bins = float(np.clip(delta_bins, -0.5, 0.5))
+
+    offset = float(rel[local_best]) + delta_bins * step
+    peak_cents = nominal_cents + offset
+    return round(peak_cents, 1), round(offset, 1)
+
+
+def compute_folded_kde_payload(
+    vocal_cents: np.ndarray,
+    vocal_voiced: np.ndarray,
+    violin_cents: np.ndarray,
+    violin_voiced: np.ndarray,
+    *,
+    sigma_cents: float = 12.0,
+    min_density: float = 0.08,
+) -> dict[str, Any]:
+    """Build periodic 1-octave folded KDE arrays plus per-swara microtonal peak drift summary."""
+    vocal_density = compute_folded_kde(vocal_cents, vocal_voiced, sigma_cents=sigma_cents)
+    violin_density = compute_folded_kde(violin_cents, violin_voiced, sigma_cents=sigma_cents)
+
+    swara_peaks: list[dict[str, Any]] = []
+    for swara, nominal in _SWARA_12_BINS:
+        v_peak, v_off = _find_local_circular_peak(
+            vocal_density, FOLDED_KDE_GRID_CENTS, nominal, min_density=min_density
+        )
+        a_peak, a_off = _find_local_circular_peak(
+            violin_density, FOLDED_KDE_GRID_CENTS, nominal, min_density=min_density
+        )
+        if v_peak is None and a_peak is None:
+            continue
+        delta = round(a_off - v_off, 1) if (v_off is not None and a_off is not None) else None
+        swara_peaks.append(
+            {
+                "swara": swara,
+                "nominal_cents": nominal,
+                "vocal_peak_cents": v_peak,
+                "violin_peak_cents": a_peak,
+                "vocal_offset_cents": v_off,
+                "violin_offset_cents": a_off,
+                "delta_cents": delta,
+            }
+        )
+
+    return {
+        "grid_cents": [round(float(x), 1) for x in FOLDED_KDE_GRID_CENTS],
+        "vocal_density": [round(float(x), 4) for x in vocal_density],
+        "violin_density": [round(float(x), 4) for x in violin_density],
+        "swara_peaks": swara_peaks,
+    }
+
+
 def _nan_to_none_list(arr: np.ndarray, decimals: int = 2) -> list[float | None]:
     """Convert a float array to JSON-safe Python list replacing NaN/Inf with ``None``."""
     out: list[float | None] = []
@@ -371,9 +536,10 @@ def build_clip_analysis_payload(
     vocal_conf = compute_voicing_confidence(vocal_voiced, vocal_rms)
     violin_conf = compute_voicing_confidence(violin_voiced, violin_rms)
 
-    # Full-clip KDE curves at full 10 ms resolution before optional decimation
+    # Full-clip KDE curves (multi-octave + periodic 1-octave folded) at full 10 ms resolution
     vocal_kde = compute_kde_curve(vocal_cents, vocal_voiced)
     violin_kde = compute_kde_curve(violin_cents, violin_voiced)
+    folded_kde = compute_folded_kde_payload(vocal_cents, vocal_voiced, violin_cents, violin_voiced)
 
     # Suggested default Y-axis framing
     all_valid = np.concatenate([vocal_cents[vocal_voiced], violin_cents[violin_voiced]])
@@ -441,6 +607,7 @@ def build_clip_analysis_payload(
             "vocal_density": [round(float(x), 4) for x in vocal_kde],
             "violin_density": [round(float(x), 4) for x in violin_kde],
         },
+        "folded_kde": folded_kde,
         "clip_gamaka": meta.get("gamaka") or {},
         "source": meta.get("source") or {},
     }
@@ -534,6 +701,7 @@ def compute_phrase_metrics_payload(
 
     vocal_summary = _summarize_voice_phrase(t_win, vocal_c, vocal_v)
     violin_summary = _summarize_voice_phrase(t_win, violin_c, violin_v)
+    folded_kde = compute_folded_kde_payload(vocal_c, vocal_v, violin_c, violin_v)
 
     # Local DTW shadowing lag on the selected phrase window
     window_dur_ms = max(200.0, (float(end_s) - float(start_s)) * 1000.0)
@@ -568,6 +736,7 @@ def compute_phrase_metrics_payload(
             "vocal_density": vocal_summary["kde_density"],
             "violin_density": violin_summary["kde_density"],
         },
+        "folded_kde": folded_kde,
         "shadowing": {
             "lag_ms": None if shadow.aligned_frames == 0 or not math.isfinite(shadow.lag_ms) else round(float(shadow.lag_ms), 1),
             "lag_std_ms": None if shadow.aligned_frames == 0 or not math.isfinite(shadow.lag_std_ms) else round(float(shadow.lag_std_ms), 1),

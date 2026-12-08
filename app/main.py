@@ -12,8 +12,9 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import __version__ as APP_VERSION
 from app.api import create_api_router
-from core import __brand__, __version__
+from core import __brand__
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -30,7 +31,7 @@ def create_app(
 
     application = FastAPI(
         title=f"{__brand__} Interactive Visual Workbench",
-        version=__version__,
+        version=APP_VERSION,
         description="Headless Dual-Voice Microtonal Pitch & Gamaka Analysis Workbench for Carnatic Music",
     )
 
@@ -42,6 +43,10 @@ def create_app(
     @application.get("/", include_in_schema=False)
     async def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+
+    @application.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon() -> FileResponse:
+        return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
 
     return application
 

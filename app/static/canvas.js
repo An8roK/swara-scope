@@ -758,17 +758,24 @@ class SwaraCanvasView {
 }
 
 class KdeFingerprintView {
-  constructor(canvasEl, swaraView) {
+  constructor(canvasEl, swaraView, hoverHudEl = null) {
     this.canvas = canvasEl;
     this.ctx = canvasEl.getContext("2d");
     this.swaraView = swaraView;
+    this.hoverHud = hoverHudEl;
 
-    this.padLeft = 8;
+    this.padLeftSynced = 8;
+    this.padLeftFolded = 38;
     this.padRight = 12;
     this.padTop = SHARED_PAD_TOP;
     this.padBottom = SHARED_PAD_BOTTOM;
 
+    this.viewMode = "synced"; // "synced" | "folded"
     this.kde = null;
+    this.foldedKde = null;
+    this.hoveredSwaraNominal = null;
+
+    this._bindEvents();
     this.resize();
   }
 
@@ -783,9 +790,60 @@ class KdeFingerprintView {
     this.render();
   }
 
-  setKde(kdePayload) {
-    this.kde = kdePayload;
+  setViewMode(mode) {
+    this.viewMode = mode === "folded" ? "folded" : "synced";
+    this.hoveredSwaraNominal = null;
+    if (this.hoverHud) this.hoverHud.classList.add("hidden");
     this.render();
+  }
+
+  setKde(kdePayload, foldedKdePayload = null) {
+    this.kde = kdePayload;
+    if (foldedKdePayload !== null) {
+      this.foldedKde = foldedKdePayload;
+    }
+    this.render();
+  }
+
+  _plotHeight() {
+    return Math.max(10, this.cssHeight - this.padTop - this.padBottom);
+  }
+
+  _foldedCentsToY(c) {
+    const frac = c / 1200.0;
+    return this.padTop + (1 - frac) * this._plotHeight();
+  }
+
+  _foldedYToCents(y) {
+    const frac = 1 - (y - this.padTop) / this._plotHeight();
+    return frac * 1200.0;
+  }
+
+  _buildFoldedRails() {
+    const ragaSet = RAGA_PRESETS[this.swaraView.ragaKey] || null;
+    const baseSet = this.swaraView.railMode === "22shruti" ? SHRUTI_22_JI : SWARA_12TET;
+    const rails = [];
+    for (const item of baseSet) {
+      const swara12 = item.swara12 !== undefined ? item.swara12 : item.cents;
+      rails.push({
+        cents: item.cents,
+        label: item.label,
+        anchor: Boolean(item.anchor),
+        isSa: Boolean(item.isSa),
+        inRaga: ragaSet ? ragaSet.has(swara12) : true,
+        ragaActive: Boolean(ragaSet),
+      });
+    }
+    // Top octave closure Ṡ at 1200c
+    rails.push({
+      cents: 1200,
+      label: "Ṡ",
+      anchor: true,
+      isSa: true,
+      inRaga: true,
+      ragaActive: Boolean(ragaSet),
+    });
+    return rails;
   }
 
   render() {
@@ -797,11 +855,20 @@ class KdeFingerprintView {
     ctx.fillStyle = "#0C1018";
     ctx.fillRect(0, 0, w, h);
 
-    const plotW = Math.max(10, w - this.padLeft - this.padRight);
-    const plotH = Math.max(10, h - this.padTop - this.padBottom);
+    if (this.viewMode === "folded") {
+      this._renderFolded(ctx, w, h);
+    } else {
+      this._renderSynced(ctx, w, h);
+    }
+  }
+
+  _renderSynced(ctx, w, h) {
+    const padLeft = this.padLeftSynced;
+    const plotW = Math.max(10, w - padLeft - this.padRight);
+    const plotH = this._plotHeight();
 
     // Matching subtle octave register shading aligned horizontally with SwaraCanvasView
-    this.swaraView._drawOctaveBands(ctx, this.padLeft, plotW, false);
+    this.swaraView._drawOctaveBands(ctx, padLeft, plotW, false);
 
     // Draw horizontally locked swara rails matching SwaraCanvasView pixel-for-pixel
     const rails = this.swaraView._buildVisibleRails();
@@ -821,23 +888,28 @@ class KdeFingerprintView {
         ctx.lineWidth = r.anchor ? 1.2 : 0.8;
       }
       ctx.beginPath();
-      ctx.moveTo(this.padLeft, y);
-      ctx.lineTo(this.padLeft + plotW, y);
+      ctx.moveTo(padLeft, y);
+      ctx.lineTo(padLeft + plotW, y);
       ctx.stroke();
     }
 
     if (this.kde && this.kde.grid_cents && this.kde.grid_cents.length > 0) {
       ctx.save();
       ctx.beginPath();
-      ctx.rect(this.padLeft, this.padTop, plotW, plotH);
+      ctx.rect(padLeft, this.padTop, plotW, plotH);
       ctx.clip();
 
+      const mapY = (c) => this.swaraView.centsToY(c);
       if (this.swaraView.showViolin) {
         this._drawDensityCurve(
           ctx,
           this.kde.grid_cents,
           this.kde.violin_density,
+          padLeft,
           plotW,
+          mapY,
+          this.swaraView.yMin - 20,
+          this.swaraView.yMax + 20,
           "rgba(56, 189, 248, 0.92)",
           "rgba(56, 189, 248, 0.20)"
         );
@@ -847,7 +919,11 @@ class KdeFingerprintView {
           ctx,
           this.kde.grid_cents,
           this.kde.vocal_density,
+          padLeft,
           plotW,
+          mapY,
+          this.swaraView.yMin - 20,
+          this.swaraView.yMax + 20,
           "rgba(245, 176, 65, 0.95)",
           "rgba(245, 176, 65, 0.22)"
         );
@@ -855,31 +931,175 @@ class KdeFingerprintView {
       ctx.restore();
     }
 
-    // Left baseline axis
+    this._drawAxesFooter(ctx, padLeft, plotW, plotH, "0.0", "Density 1.0");
+  }
+
+  _renderFolded(ctx, w, h) {
+    const padLeft = this.padLeftFolded;
+    const plotW = Math.max(10, w - padLeft - this.padRight);
+    const plotH = this._plotHeight();
+    const mapY = (c) => this._foldedCentsToY(c);
+
+    // Subtle dark plot box
+    ctx.fillStyle = "#0D121B";
+    ctx.fillRect(padLeft, this.padTop, plotW, plotH);
+
+    // Highlight hovered swara band (+/-45c)
+    if (this.hoveredSwaraNominal !== null) {
+      const nom = this.hoveredSwaraNominal;
+      const drawBand = (loC, hiC) => {
+        const yTop = Math.max(this.padTop, mapY(Math.min(1200, hiC)));
+        const yBot = Math.min(this.padTop + plotH, mapY(Math.max(0, loC)));
+        if (yBot > yTop) {
+          ctx.fillStyle = "rgba(148, 163, 184, 0.09)";
+          ctx.fillRect(padLeft, yTop, plotW, yBot - yTop);
+        }
+      };
+      if (nom === 0) {
+        drawBand(0, 45);
+        drawBand(1155, 1200);
+      } else {
+        drawBand(nom - 45, nom + 45);
+      }
+    }
+
+    // Single-octave 12-TET or 22-Shruti rails + crisp internal swara labels
+    const rails = this._buildFoldedRails();
+    const dense22 = this.swaraView.railMode === "22shruti" && plotH < 360;
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+
+    for (const r of rails) {
+      const y = Math.round(mapY(r.cents)) + 0.5;
+      if (r.isSa) {
+        ctx.strokeStyle = "rgba(245, 176, 65, 0.52)";
+        ctx.lineWidth = 1.65;
+      } else if (r.ragaActive) {
+        ctx.strokeStyle = r.inRaga
+          ? (r.anchor ? "rgba(245, 176, 65, 0.36)" : "rgba(56, 189, 248, 0.28)")
+          : "rgba(30, 41, 59, 0.22)";
+        ctx.lineWidth = r.anchor ? 1.2 : 0.85;
+      } else {
+        ctx.strokeStyle = r.anchor ? "rgba(148, 163, 184, 0.32)" : "rgba(51, 65, 85, 0.30)";
+        ctx.lineWidth = r.anchor ? 1.2 : 0.8;
+      }
+
+      ctx.beginPath();
+      ctx.moveTo(padLeft, y);
+      ctx.lineTo(padLeft + plotW, y);
+      ctx.stroke();
+
+      if (!dense22 || r.anchor || (r.ragaActive && r.inRaga)) {
+        if (r.isSa) {
+          ctx.fillStyle = "#F5B041";
+          ctx.font = '700 10.5px "JetBrains Mono", Consolas, monospace';
+        } else {
+          ctx.font = '9.5px "JetBrains Mono", Consolas, monospace';
+          if (r.ragaActive && !r.inRaga) {
+            ctx.fillStyle = "rgba(100, 116, 139, 0.40)";
+          } else if (r.anchor) {
+            ctx.fillStyle = "#FCD34D";
+          } else if (r.ragaActive && r.inRaga) {
+            ctx.fillStyle = "#BAE6FD";
+          } else {
+            ctx.fillStyle = "#94A3B8";
+          }
+        }
+        ctx.fillText(r.label, padLeft - 5, y);
+      }
+    }
+
+    // Overlay folded Vocal & Violin KDE curves on [0, 1200]
+    if (this.foldedKde && this.foldedKde.grid_cents && this.foldedKde.grid_cents.length > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, this.padTop, plotW, plotH);
+      ctx.clip();
+
+      if (this.swaraView.showViolin) {
+        this._drawDensityCurve(
+          ctx,
+          this.foldedKde.grid_cents,
+          this.foldedKde.violin_density,
+          padLeft,
+          plotW,
+          mapY,
+          -1,
+          1201,
+          "rgba(56, 189, 248, 0.94)",
+          "rgba(56, 189, 248, 0.22)"
+        );
+      }
+      if (this.swaraView.showVocal) {
+        this._drawDensityCurve(
+          ctx,
+          this.foldedKde.grid_cents,
+          this.foldedKde.vocal_density,
+          padLeft,
+          plotW,
+          mapY,
+          -1,
+          1201,
+          "rgba(245, 176, 65, 0.96)",
+          "rgba(245, 176, 65, 0.24)"
+        );
+      }
+
+      // Draw subtle horizontal peak tick markers for each active swara peak
+      const peaks = this.foldedKde.swara_peaks || [];
+      const ragaSet = RAGA_PRESETS[this.swaraView.ragaKey] || null;
+      for (const pk of peaks) {
+        if (ragaSet && !ragaSet.has(pk.nominal_cents)) continue;
+        const wrapPos = (c) => ((c % 1200) + 1200) % 1200;
+
+        if (this.swaraView.showVocal && pk.vocal_peak_cents !== null && pk.vocal_peak_cents !== undefined) {
+          const yv = mapY(wrapPos(pk.vocal_peak_cents));
+          ctx.strokeStyle = "rgba(245, 176, 65, 0.95)";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(padLeft + plotW - 10, yv);
+          ctx.lineTo(padLeft + plotW - 1, yv);
+          ctx.stroke();
+        }
+        if (this.swaraView.showViolin && pk.violin_peak_cents !== null && pk.violin_peak_cents !== undefined) {
+          const ya = mapY(wrapPos(pk.violin_peak_cents));
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.95)";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(padLeft + 1, ya);
+          ctx.lineTo(padLeft + 10, ya);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    this._drawAxesFooter(ctx, padLeft, plotW, plotH, "0–1200¢", "mod 1-Oct");
+  }
+
+  _drawAxesFooter(ctx, padLeft, plotW, plotH, leftLabel, rightLabel) {
     ctx.strokeStyle = "#1E293B";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(this.padLeft + 0.5, this.padTop);
-    ctx.lineTo(this.padLeft + 0.5, this.padTop + plotH);
+    ctx.moveTo(padLeft + 0.5, this.padTop);
+    ctx.lineTo(padLeft + 0.5, this.padTop + plotH);
     ctx.stroke();
 
-    // Footer axis label
     ctx.fillStyle = "#64748B";
     ctx.font = '10px "JetBrains Mono", Consolas, monospace';
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    ctx.fillText("0.0", this.padLeft, this.padTop + plotH + 7);
+    ctx.fillText(leftLabel, padLeft, this.padTop + plotH + 7);
     ctx.textAlign = "right";
-    ctx.fillText("Density 1.0", this.padLeft + plotW, this.padTop + plotH + 7);
+    ctx.fillText(rightLabel, padLeft + plotW, this.padTop + plotH + 7);
   }
 
-  _drawDensityCurve(ctx, gridCents, density, plotW, strokeStyle, fillStyle) {
-    const baseX = this.padLeft;
+  _drawDensityCurve(ctx, gridCents, density, baseX, plotW, mapY, minC, maxC, strokeStyle, fillStyle) {
     const pts = [];
     for (let i = 0; i < gridCents.length; i++) {
       const c = gridCents[i];
-      if (c < this.swaraView.yMin - 20 || c > this.swaraView.yMax + 20) continue;
-      const y = this.swaraView.centsToY(c);
+      if (c < minC || c > maxC) continue;
+      const y = mapY(c);
       const x = baseX + Math.max(0, Math.min(1, density[i] || 0)) * (plotW - 4);
       pts.push([x, y]);
     }
@@ -903,6 +1123,73 @@ class KdeFingerprintView {
     ctx.strokeStyle = strokeStyle;
     ctx.lineWidth = 1.75;
     ctx.stroke();
+  }
+
+  _bindEvents() {
+    this.canvas.addEventListener("mousemove", (e) => {
+      if (this.viewMode !== "folded" || !this.foldedKde || !this.hoverHud) {
+        if (this.hoverHud) this.hoverHud.classList.add("hidden");
+        return;
+      }
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const plotH = this._plotHeight();
+      if (y < this.padTop || y > this.padTop + plotH || x < this.padLeftFolded - 10) {
+        this.hoveredSwaraNominal = null;
+        this.hoverHud.classList.add("hidden");
+        this.render();
+        return;
+      }
+
+      const cCursor = Math.max(0, Math.min(1200, this._foldedYToCents(y)));
+      const nearestSemi = Math.round(cCursor / 100) % 12;
+      const nominal = nearestSemi * 100;
+      const swaraInfo = SWARA_12TET[nearestSemi];
+      const peaks = this.foldedKde.swara_peaks || [];
+      const pk = peaks.find((p) => Math.round(p.nominal_cents) === nominal) || null;
+
+      if (this.hoveredSwaraNominal !== nominal) {
+        this.hoveredSwaraNominal = nominal;
+        this.render();
+      }
+
+      const fmtOff = (off) => {
+        if (off === null || off === undefined || !Number.isFinite(off)) return "—";
+        return `${off >= 0 ? "+" : ""}${off.toFixed(1)}¢`;
+      };
+
+      const vLine = pk && pk.vocal_offset_cents !== null
+        ? `${fmtOff(pk.vocal_offset_cents)} (${pk.vocal_peak_cents.toFixed(1)}¢)`
+        : "—";
+      const aLine = pk && pk.violin_offset_cents !== null
+        ? `${fmtOff(pk.violin_offset_cents)} (${pk.violin_peak_cents.toFixed(1)}¢)`
+        : "—";
+      const dLine = pk && pk.delta_cents !== null
+        ? `${pk.delta_cents >= 0 ? "+" : ""}${pk.delta_cents.toFixed(1)}¢`
+        : "—";
+
+      this.hoverHud.innerHTML =
+        `<div><span style="color:#E6EDF7;font-weight:700">${swaraInfo.label}</span> <span style="color:#94A3B8">(${nominal}¢)</span></div>` +
+        `<div style="color:#F5B041">Vocal : ${vLine}</div>` +
+        `<div style="color:#38BDF8">Violin: ${aLine}</div>` +
+        `<div style="color:#CBD5E1">Δ (Vln − Vcl): <strong>${dLine}</strong></div>`;
+
+      this.hoverHud.classList.remove("hidden");
+      const hudW = this.hoverHud.offsetWidth || 180;
+      const left = Math.max(6, Math.min(this.cssWidth - hudW - 6, x - hudW - 10));
+      const top = Math.max(26, Math.min(this.cssHeight - 86, y - 34));
+      this.hoverHud.style.left = `${left}px`;
+      this.hoverHud.style.top = `${top}px`;
+    });
+
+    this.canvas.addEventListener("mouseleave", () => {
+      if (this.hoveredSwaraNominal !== null) {
+        this.hoveredSwaraNominal = null;
+        this.render();
+      }
+      if (this.hoverHud) this.hoverHud.classList.add("hidden");
+    });
   }
 }
 

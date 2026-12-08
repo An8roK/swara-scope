@@ -1,14 +1,34 @@
 /**
- * SwaraScope Gamaka Microscope (Phase Portrait & Diagnostics) + Workbench Controller
+ * SwaraScope Gamaka Microscope (Phase Portrait, Live Orbit Cursor & Diagnostics) + Workbench Controller
  */
+
+function quantileSorted(sortedArr, q) {
+  const n = sortedArr.length;
+  if (n === 0) return 0;
+  if (n === 1) return sortedArr[0];
+  const pos = Math.max(0, Math.min(n - 1, q * (n - 1)));
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const frac = pos - lo;
+  return sortedArr[lo] * (1 - frac) + sortedArr[hi] * frac;
+}
 
 class PhasePortraitView {
   constructor(canvasEl) {
     this.canvas = canvasEl;
     this.ctx = canvasEl.getContext("2d");
     this.metrics = null;
+
+    // Top-bar global visibility & local microscope focus controls
     this.showVocal = true;
     this.showViolin = true;
+    this.voiceFilter = "both"; // "both" | "vocal" | "violin"
+    this.registerMode = "abs"; // "abs" | "fold"
+
+    // Live 60 FPS playhead cursor state
+    this.playheadS = null;
+    this._cursorWasActive = false;
+
     this.resize();
   }
 
@@ -28,6 +48,53 @@ class PhasePortraitView {
     this.render();
   }
 
+  setVoiceFilter(mode) {
+    this.voiceFilter = mode;
+    this.render();
+  }
+
+  setRegisterMode(mode) {
+    this.registerMode = mode === "fold" ? "fold" : "abs";
+    this.render();
+  }
+
+  setPlayhead(timeS) {
+    this.playheadS = timeS;
+    if (!this.metrics) return;
+    const inWindow =
+      timeS !== null &&
+      Number.isFinite(timeS) &&
+      timeS >= this.metrics.start_s - 0.02 &&
+      timeS <= this.metrics.end_s + 0.02;
+
+    if (inWindow || this._cursorWasActive) {
+      this._cursorWasActive = inWindow;
+      this.render();
+    }
+  }
+
+  _transformPoints(rawPts) {
+    if (!rawPts || rawPts.length === 0) return [];
+    if (this.registerMode !== "fold") return rawPts;
+    return rawPts.map((p) => ({
+      t: p.t,
+      c: ((p.c % 1200) + 1200) % 1200,
+      dc_dt: p.dc_dt,
+    }));
+  }
+
+  _isVocalVisible() {
+    if (this.voiceFilter === "violin") return false;
+    if (this.voiceFilter === "vocal") return true;
+    return this.showVocal;
+  }
+
+  _isViolinVisible() {
+    if (this.voiceFilter === "vocal") return false;
+    if (this.voiceFilter === "violin") return true;
+    return this.showViolin;
+  }
+
   render() {
     const ctx = this.ctx;
     const w = this.cssWidth;
@@ -37,15 +104,19 @@ class PhasePortraitView {
     ctx.fillStyle = "#090C12";
     ctx.fillRect(0, 0, w, h);
 
-    const padL = 44;
+    const padL = 46;
     const padR = 14;
     const padT = 10;
     const padB = 22;
     const plotW = Math.max(10, w - padL - padR);
     const plotH = Math.max(10, h - padT - padB);
 
-    const vPts = (this.showVocal && this.metrics?.vocal?.phase_portrait) || [];
-    const aPts = (this.showViolin && this.metrics?.violin?.phase_portrait) || [];
+    const vPts = this._isVocalVisible()
+      ? this._transformPoints(this.metrics?.vocal?.phase_portrait)
+      : [];
+    const aPts = this._isViolinVisible()
+      ? this._transformPoints(this.metrics?.violin?.phase_portrait)
+      : [];
     const allPts = [...vPts, ...aPts];
 
     if (allPts.length < 2) {
@@ -57,42 +128,61 @@ class PhasePortraitView {
       return;
     }
 
-    let cMin = Infinity;
-    let cMax = -Infinity;
-    let maxSpeed = 800;
-    for (const p of allPts) {
-      if (p.c < cMin) cMin = p.c;
-      if (p.c > cMax) cMax = p.c;
-      const absV = Math.abs(p.dc_dt);
-      if (absV > maxSpeed) maxSpeed = absV;
+    // Tight Auto-Framing: 2nd–98th percentile cents + 45c padding (min span 180c)
+    const cVals = allPts.map((p) => p.c).sort((a, b) => a - b);
+    const vAbsVals = allPts.map((p) => Math.abs(p.dc_dt)).sort((a, b) => a - b);
+
+    let cMin = quantileSorted(cVals, 0.02) - 45;
+    let cMax = quantileSorted(cVals, 0.98) + 45;
+    if (cMax - cMin < 180) {
+      const mid = 0.5 * (cMin + cMax);
+      cMin = mid - 90;
+      cMax = mid + 90;
     }
-    const cPad = Math.max(40, (cMax - cMin) * 0.12);
-    cMin -= cPad;
-    cMax += cPad;
-    maxSpeed = Math.min(8000, Math.ceil(maxSpeed / 500) * 500);
+    if (this.registerMode === "fold") {
+      cMin = Math.max(-20, cMin);
+      cMax = Math.min(1220, cMax);
+      if (cMax - cMin < 180) {
+        const mid = Math.max(90, Math.min(1110, 0.5 * (cMin + cMax)));
+        cMin = mid - 90;
+        cMax = mid + 90;
+      }
+    }
+
+    // Symmetric velocity framing via 98th percentile of |dc/dt| with +/-1500 c/s floor
+    const p98Speed = quantileSorted(vAbsVals, 0.98);
+    const maxSpeed = Math.max(1500, Math.min(7500, Math.ceil((p98Speed * 1.15) / 250) * 250));
 
     const toX = (c) => padL + ((c - cMin) / Math.max(1e-6, cMax - cMin)) * plotW;
     const toY = (v) => padT + (1 - (v + maxSpeed) / (2 * maxSpeed)) * plotH;
 
-    // Subtle 100-cent vertical swara guides
+    // Subtle 100-cent vertical swara guides with Carnatic register labels
     const firstSemi = Math.ceil(cMin / 100) * 100;
     ctx.font = '9.5px "JetBrains Mono", Consolas, monospace';
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
+    const swaraNames = ["S", "R₁", "R₂", "G₂", "G₃", "M₁", "M₂", "P", "D₁", "D₂", "N₂", "N₃"];
     for (let sc = firstSemi; sc <= cMax; sc += 100) {
       const x = Math.round(toX(sc)) + 0.5;
-      ctx.strokeStyle = sc % 1200 === 0 ? "rgba(245, 176, 65, 0.28)" : "rgba(30, 41, 59, 0.55)";
-      ctx.lineWidth = 1;
+      if (x < padL || x > padL + plotW) continue;
+      const isSa = sc % 1200 === 0;
+      ctx.strokeStyle = isSa ? "rgba(245, 176, 65, 0.36)" : "rgba(30, 41, 59, 0.55)";
+      ctx.lineWidth = isSa ? 1.25 : 1;
       ctx.beginPath();
       ctx.moveTo(x, padT);
       ctx.lineTo(x, padT + plotH);
       ctx.stroke();
 
       if ((cMax - cMin) < 1100 || sc % 200 === 0) {
-        ctx.fillStyle = "#64748B";
-        const pc = (((Math.round(sc / 100) % 12) + 12) % 12);
-        const names = ["S", "R1", "R2", "G2", "G3", "M1", "M2", "P", "D1", "D2", "N2", "N3"];
-        ctx.fillText(names[pc], x, padT + plotH + 4);
+        const semiIdx = Math.round(sc / 100);
+        const pc = ((semiIdx % 12) + 12) % 12;
+        const oct = this.registerMode === "fold" ? 0 : Math.floor(semiIdx / 12);
+        let lbl = swaraNames[pc];
+        if (oct > 0) lbl = `${lbl}̇`;
+        else if (oct < 0) lbl = `${lbl}̣`;
+        if (this.registerMode === "fold" && sc === 1200) lbl = "Ṡ";
+        ctx.fillStyle = isSa ? "#F5B041" : "#64748B";
+        ctx.fillText(lbl, x, padT + plotH + 4);
       }
     }
 
@@ -114,38 +204,133 @@ class PhasePortraitView {
     ctx.fillText("0 ¢/s", padL - 5, yZero);
     ctx.fillText(`-${(maxSpeed / 1000).toFixed(1)}k`, padL - 5, padT + plotH - 4);
 
-    // Draw geometric phase orbits
+    // Draw geometric phase orbits + Live 60 FPS Orbit Cursors
     ctx.save();
     ctx.beginPath();
     ctx.rect(padL, padT, plotW, plotH);
     ctx.clip();
 
+    const liveActive =
+      this.playheadS !== null &&
+      this.metrics &&
+      this.playheadS >= this.metrics.start_s &&
+      this.playheadS <= this.metrics.end_s;
+    const baseOpacityScale = liveActive ? 0.52 : 1.0;
+
     if (aPts.length >= 2) {
-      this._drawOrbit(ctx, aPts, toX, toY, "56, 189, 248");
+      this._drawOrbit(ctx, aPts, toX, toY, "56, 189, 248", baseOpacityScale);
     }
     if (vPts.length >= 2) {
-      this._drawOrbit(ctx, vPts, toX, toY, "245, 176, 65");
+      this._drawOrbit(ctx, vPts, toX, toY, "245, 176, 65", baseOpacityScale);
     }
+
+    if (liveActive) {
+      if (aPts.length >= 2) {
+        this._drawLiveCursor(ctx, aPts, this.playheadS, toX, toY, "56, 189, 248", "#BAE6FD");
+      }
+      if (vPts.length >= 2) {
+        this._drawLiveCursor(ctx, vPts, this.playheadS, toX, toY, "245, 176, 65", "#FEF08A");
+      }
+    }
+
     ctx.restore();
   }
 
-  _drawOrbit(ctx, pts, toX, toY, rgb) {
+  _drawOrbit(ctx, pts, toX, toY, rgb, opacityScale = 1.0) {
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     const n = pts.length;
     for (let i = 1; i < n; i++) {
       const p0 = pts[i - 1];
       const p1 = pts[i];
-      // Lift stroke cleanly across unvoiced gaps (> 20 ms) or discontinuous pitch jumps (> 220c)
-      // to eliminate artificial hourglass slashes across the phase portrait.
+      // Strict stroke lift across unvoiced gaps (> 20 ms) or discontinuous jumps (> 220c, incl. 0/1200 wrap)
       if ((p1.t - p0.t) > 0.022 || Math.abs(p1.c - p0.c) > 220) continue;
-      const alpha = 0.25 + 0.65 * (i / n);
+      const alpha = (0.24 + 0.64 * (i / n)) * opacityScale;
       ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
       ctx.lineWidth = 1.45;
       ctx.beginPath();
       ctx.moveTo(toX(p0.c), toY(p0.dc_dt));
       ctx.lineTo(toX(p1.c), toY(p1.dc_dt));
       ctx.stroke();
+    }
+  }
+
+  _drawLiveCursor(ctx, pts, playheadS, toX, toY, rgb, coreHex) {
+    const trailWindowS = 0.15;
+    const tMin = playheadS - trailWindowS;
+
+    // Collect trail points inside [playheadS - 150ms, playheadS]
+    const trail = [];
+    let headPt = null;
+
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (p.t < tMin) continue;
+      if (p.t <= playheadS) {
+        trail.push(p);
+      } else {
+        // Interpolate smoothly between pts[i-1] and pts[i] when contiguous
+        if (i > 0) {
+          const prev = pts[i - 1];
+          const dt = p.t - prev.t;
+          if (dt > 0 && dt <= 0.022 && Math.abs(p.c - prev.c) <= 220 && playheadS >= prev.t) {
+            const u = (playheadS - prev.t) / dt;
+            headPt = {
+              t: playheadS,
+              c: prev.c + u * (p.c - prev.c),
+              dc_dt: prev.dc_dt + u * (p.dc_dt - prev.dc_dt),
+            };
+          }
+        }
+        break;
+      }
+    }
+
+    if (!headPt && trail.length > 0) {
+      const last = trail[trail.length - 1];
+      if (playheadS - last.t <= 0.025) {
+        headPt = last;
+      }
+    }
+    if (headPt) {
+      trail.push(headPt);
+    }
+
+    // Draw fading ~150 ms motion trail
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (let i = 1; i < trail.length; i++) {
+      const p0 = trail[i - 1];
+      const p1 = trail[i];
+      if ((p1.t - p0.t) > 0.025 || Math.abs(p1.c - p0.c) > 220) continue;
+      const age = Math.max(0, Math.min(1, (playheadS - p1.t) / trailWindowS));
+      const fade = 1 - age;
+      ctx.strokeStyle = `rgba(${rgb}, ${(0.20 + 0.78 * fade).toFixed(3)})`;
+      ctx.lineWidth = 1.6 + 1.8 * fade;
+      ctx.beginPath();
+      ctx.moveTo(toX(p0.c), toY(p0.dc_dt));
+      ctx.lineTo(toX(p1.c), toY(p1.dc_dt));
+      ctx.stroke();
+    }
+
+    // Draw glowing instantaneous head dot
+    if (headPt) {
+      const hx = toX(headPt.c);
+      const hy = toY(headPt.dc_dt);
+
+      const glow = ctx.createRadialGradient(hx, hy, 1, hx, hy, 11);
+      glow.addColorStop(0, `rgba(${rgb}, 0.85)`);
+      glow.addColorStop(0.45, `rgba(${rgb}, 0.30)`);
+      glow.addColorStop(1, `rgba(${rgb}, 0.0)`);
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 11, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = coreHex;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 3.6, 0, Math.PI * 2);
+      ctx.fill();
     }
   }
 }
@@ -190,7 +375,8 @@ class SwaraScopeWorkbench {
     );
     this.kdeView = new KdeFingerprintView(
       document.getElementById("kdeCanvas"),
-      this.swaraView
+      this.swaraView,
+      document.getElementById("kdeHoverHud")
     );
     this.phaseView = new PhasePortraitView(document.getElementById("phaseCanvas"));
 
@@ -256,6 +442,7 @@ class SwaraScopeWorkbench {
   _wireCallbacks() {
     this.audio.onTimeUpdate = (t) => {
       this.swaraView.setPlayhead(t);
+      this.phaseView.setPlayhead(t);
       this.el.currentTimeLabel.textContent = fmtClock(t);
     };
     this.audio.onPlayStateChange = (playing) => {
@@ -310,6 +497,33 @@ class SwaraScopeWorkbench {
         this.swaraView.railMode = btn.dataset.railMode;
         this.swaraView.render();
         this.kdeView.render();
+      });
+    });
+
+    // KDE view mode toggle (Synced vs Folded 1-Oct)
+    document.querySelectorAll("[data-kde-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-kde-view]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.kdeView.setViewMode(btn.dataset.kdeView);
+      });
+    });
+
+    // Phase portrait voice filter (Both | Vocal | Violin)
+    document.querySelectorAll("[data-phase-voice]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-phase-voice]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.phaseView.setVoiceFilter(btn.dataset.phaseVoice);
+      });
+    });
+
+    // Phase portrait register mode (Abs | Fold Oct)
+    document.querySelectorAll("[data-phase-register]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-phase-register]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.phaseView.setRegisterMode(btn.dataset.phaseRegister);
       });
     });
 
@@ -513,7 +727,7 @@ class SwaraScopeWorkbench {
       for (const clip of this.clips) {
         const opt = document.createElement("option");
         opt.value = clip.clip_id;
-        opt.textContent = `${clip.display_label} · ${clip.kattai}`;
+        opt.textContent = clip.display_label;
         this.el.clipSelect.appendChild(opt);
       }
 
@@ -565,7 +779,7 @@ class SwaraScopeWorkbench {
         this.audio.clearLoop();
         this.swaraView.setLoop(null, null);
         this.el.loopRangeBadge.classList.add("hidden");
-        this._setKdeMode(false, analysis.kde);
+        this._setKdeMode(false, analysis.kde, analysis.folded_kde);
 
         // Populate Gamaka Microscope immediately with the prominent default 5s phrase
         const dStart = analysis.view_defaults.default_phrase_start_s;
@@ -574,7 +788,7 @@ class SwaraScopeWorkbench {
       } else if (this.activeLoop) {
         await this.fetchPhraseMetrics(this.activeLoop.start, this.activeLoop.end, true);
       } else {
-        this._setKdeMode(false, analysis.kde);
+        this._setKdeMode(false, analysis.kde, analysis.folded_kde);
         const dStart = analysis.view_defaults.default_phrase_start_s;
         const dEnd = analysis.view_defaults.default_phrase_end_s;
         await this.fetchPhraseMetrics(dStart, dEnd, false);
@@ -621,17 +835,17 @@ class SwaraScopeWorkbench {
     this.swaraView.setLoop(null, null);
     this._updateLoopBadge(null, null);
     if (this.analysisData) {
-      this._setKdeMode(false, this.analysisData.kde);
+      this._setKdeMode(false, this.analysisData.kde, this.analysisData.folded_kde);
       const dStart = this.analysisData.view_defaults.default_phrase_start_s;
       const dEnd = this.analysisData.view_defaults.default_phrase_end_s;
       this.fetchPhraseMetrics(dStart, dEnd, false);
     }
   }
 
-  _setKdeMode(isLoop, kdePayload) {
-    this.el.kdeModeBadge.textContent = isLoop ? "Loop KDE" : "Full Clip KDE";
+  _setKdeMode(isLoop, kdePayload, foldedKdePayload) {
+    this.el.kdeModeBadge.textContent = isLoop ? "Loop" : "Full Clip";
     this.el.kdeModeBadge.classList.toggle("loop-active", isLoop);
-    this.kdeView.setKde(kdePayload);
+    this.kdeView.setKde(kdePayload, foldedKdePayload);
   }
 
   async fetchPhraseMetrics(startS, endS, useLoopKde = true) {
@@ -653,10 +867,10 @@ class SwaraScopeWorkbench {
       const m = await res.json();
 
       this.el.phraseWindowLabel.textContent =
-        `${useLoopKde ? "Loop" : "Auto Phrase"}: ${m.start_s.toFixed(2)}s–${m.end_s.toFixed(2)}s (${m.duration_s.toFixed(2)}s)`;
+        `${useLoopKde ? "Loop" : "Auto"}: ${m.start_s.toFixed(2)}s–${m.end_s.toFixed(2)}s (${m.duration_s.toFixed(2)}s)`;
 
       if (useLoopKde) {
-        this._setKdeMode(true, m.kde);
+        this._setKdeMode(true, m.kde, m.folded_kde);
       }
 
       this.phaseView.setMetrics(m);
