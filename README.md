@@ -3,12 +3,17 @@
 **SwaraScope** (`v0.1`) is a headless, dual-voice microtonal pitch and *gamaka* analysis engine for Carnatic music, tuned for local consumer GPUs (NVIDIA RTX 3060 Laptop GPU — 6 GB VRAM / 16 GB RAM).
 
 - **Repository:** [github.com/An8roK/swara-scope](https://github.com/An8roK/swara-scope)
-- **Scope (`v0.1`):** UI-agnostic DSP/ML core, synthetic ground-truth verification, and end-to-end GPU smoke benchmarking.
+- **Scope (`v0.1`):** UI-agnostic DSP/ML core (`core/`), FastAPI + Dark Oscilloscope Interactive Workbench (`app/`), synthetic ground-truth verification, and end-to-end GPU smoke benchmarking.
 
 ## Architecture
 
 ```text
 swara-scope/
+├── app/              # FastAPI backend + Dark Oscilloscope Workbench (Swara-Canvas, KDE, Phase Portrait, Stem Mixer)
+│   ├── main.py
+│   ├── api.py
+│   ├── analysis.py
+│   └── static/       # index.html, styles.css, canvas.js, audio.js, microscope.js
 ├── core/
 │   ├── ingest/       # Clip-first YouTube downloader (yt-dlp --download-sections + ffmpeg) & WAV loader
 │   ├── separation/   # Sequential VRAM-guarded BS-Roformer -> Demucs percussion removal -> tanpura comb attenuation
@@ -19,7 +24,8 @@ swara-scope/
 │   └── smoke_test_clip.py
 └── tests/
     ├── test_architecture_purity.py
-    └── test_synthetic_gamaka.py
+    ├── test_synthetic_gamaka.py
+    └── test_app_api.py
 ```
 
 ### RTX 3060 VRAM Guardrails (< 5.5 GB Peak)
@@ -47,3 +53,11 @@ Run an end-to-end GPU smoke test on a YouTube slice:
 ```
 
 Optional overrides: `--tonic-hz 138.59` or `--kattai "1.5"`.
+
+Launch the **SwaraScope Interactive Visual Workbench** locally:
+
+```powershell
+.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
+```
+
+Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.

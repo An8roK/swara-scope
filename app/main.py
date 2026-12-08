@@ -1,0 +1,55 @@
+"""SwaraScope v0.1 FastAPI Workbench application entrypoint.
+
+Run locally with:
+    .venv\\Scripts\\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.api import create_api_router
+from core import __brand__, __version__
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def create_app(
+    *,
+    cache_dir: str | Path | None = None,
+    model_dir: str | Path | None = None,
+) -> FastAPI:
+    """Create and configure the SwaraScope FastAPI workbench application."""
+    resolved_cache = Path(cache_dir) if cache_dir is not None else (REPO_ROOT / ".cache")
+    resolved_models = Path(model_dir) if model_dir is not None else (REPO_ROOT / "models")
+
+    application = FastAPI(
+        title=f"{__brand__} Interactive Visual Workbench",
+        version=__version__,
+        description="Headless Dual-Voice Microtonal Pitch & Gamaka Analysis Workbench for Carnatic Music",
+    )
+
+    application.include_router(create_api_router(resolved_cache, resolved_models))
+
+    if STATIC_DIR.is_dir():
+        application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @application.get("/", include_in_schema=False)
+    async def serve_index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+
+    return application
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=False)

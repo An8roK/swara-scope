@@ -1,0 +1,428 @@
+"""FastAPI routes for the SwaraScope v0.1 Interactive Visual Workbench.
+
+Provides cached clip listing, full/downsampled pitch & KDE analysis with live
+shruti nudging, HTTP 206 Range-capable stem audio streaming, interactive phrase
+microscope diagnostics, and single-concurrency RTX 3060 background analysis jobs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+import re
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from app.analysis import (
+    build_clip_analysis_payload,
+    compute_phrase_metrics_payload,
+    list_cached_clips,
+    resolve_stem_file,
+)
+from core import __version__ as CORE_VERSION
+from core.cache import CacheStore, compute_file_sha256, compute_run_key
+from core.gamaka import analyze_kampita, compute_pitch_kinematics, compute_shadowing_lag
+from core.ingest import download_youtube_clip, load_wav, parse_timestamp_to_seconds
+from core.pitch import extract_dual_voice_pitch
+from core.separation import (
+    DEFAULT_PERCUSSION_MODEL,
+    DEFAULT_VOCAL_MODEL,
+    DEFAULT_VRAM_BUDGET_GB,
+    SeparationConfig,
+    release_vram,
+    reset_vram_peak,
+    separate_stems,
+    snapshot_vram,
+)
+
+_RANGE_HEADER_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,128}$")
+_STREAM_CHUNK_BYTES = 64 * 1024
+
+
+class PhraseMetricsRequest(BaseModel):
+    start_s: float = Field(..., ge=0.0, description="Loop start time in seconds")
+    end_s: float = Field(..., gt=0.0, description="Loop end time in seconds")
+    tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
+
+
+class AnalyzeClipRequest(BaseModel):
+    url: str = Field(..., min_length=8, description="YouTube concert URL")
+    start: str = Field(..., min_length=1, description="Clip start timestamp (e.g. 00:00:28)")
+    end: str = Field(..., min_length=1, description="Clip end timestamp (e.g. 00:01:15)")
+    tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional manual tonic override (Hz)")
+    kattai: str | None = Field(default=None, description="Optional Carnatic kattai override (e.g. '1.5')")
+
+
+def _validate_clip_id(clip_id: str, cache_dir: Path) -> Path:
+    if not _SAFE_ID_RE.match(clip_id):
+        raise HTTPException(status_code=400, detail="Invalid clip_id format.")
+    run_dir = (cache_dir / clip_id).resolve()
+    if not run_dir.is_dir() or run_dir.parent != cache_dir.resolve():
+        raise HTTPException(status_code=404, detail=f"Cached clip not found: {clip_id}")
+    if not (run_dir / "metadata.json").is_file() or not (run_dir / "pitch_curves.parquet").is_file():
+        raise HTTPException(status_code=404, detail=f"Incomplete cached clip: {clip_id}")
+    return run_dir
+
+
+def _iter_file_range(path: Path, start: int, end: int) -> Iterator[bytes]:
+    remaining = end - start + 1
+    with path.open("rb") as fh:
+        fh.seek(start)
+        while remaining > 0:
+            chunk = fh.read(min(_STREAM_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+def _build_range_response(path: Path, range_header: str | None) -> StreamingResponse:
+    file_size = path.stat().st_size
+    media_type = "audio/flac" if path.suffix.lower() == ".flac" else (
+        mimetypes.guess_type(str(path))[0] or "audio/wav"
+    )
+
+    if not range_header:
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Cache-Control": "public, max-age=3600",
+        }
+        return StreamingResponse(
+            _iter_file_range(path, 0, max(0, file_size - 1)),
+            status_code=200,
+            media_type=media_type,
+            headers=headers,
+        )
+
+    match = _RANGE_HEADER_RE.match(range_header.strip())
+    if not match:
+        raise HTTPException(
+            status_code=416,
+            detail="Malformed Range header.",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+
+    start_str, end_str = match.group(1), match.group(2)
+    if start_str == "" and end_str == "":
+        raise HTTPException(
+            status_code=416,
+            detail="Empty byte range.",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+
+    if start_str == "":
+        # Suffix range: bytes=-N
+        suffix_len = int(end_str)
+        if suffix_len <= 0:
+            raise HTTPException(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+    else:
+        start = int(start_str)
+        end = int(end_str) if end_str != "" else file_size - 1
+
+    if start >= file_size or end < start:
+        raise HTTPException(
+            status_code=416,
+            detail="Requested byte range not satisfiable.",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+
+    end = min(end, file_size - 1)
+    content_length = end - start + 1
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Range": f"bytes {start}-{end}/{file_size}",
+        "Content-Length": str(content_length),
+        "Cache-Control": "public, max-age=3600",
+    }
+    return StreamingResponse(
+        _iter_file_range(path, start, end),
+        status_code=206,
+        media_type=media_type,
+        headers=headers,
+    )
+
+
+def create_api_router(cache_dir: Path, model_dir: Path) -> APIRouter:
+    """Create the FastAPI router bound to ``cache_dir`` and ``model_dir``."""
+    router = APIRouter(prefix="/api", tags=["swarascope"])
+    resolved_cache = cache_dir.resolve()
+    resolved_models = model_dir.resolve()
+
+    # Enforce strictly single-concurrency GPU execution so RTX 3060 VRAM stays < 5.5 GiB
+    gpu_lock = asyncio.Lock()
+    jobs: dict[str, dict[str, Any]] = {}
+
+    @router.get("/clips")
+    async def get_clips() -> dict[str, Any]:
+        clips = list_cached_clips(resolved_cache)
+        return {"clips": clips, "count": len(clips)}
+
+    @router.get("/clips/{clip_id}/analysis")
+    async def get_clip_analysis(
+        clip_id: str,
+        tonic_hz: float | None = Query(default=None, gt=0.0),
+        max_points: int | None = Query(default=None, ge=100, le=50000),
+    ) -> dict[str, Any]:
+        _validate_clip_id(clip_id, resolved_cache)
+        try:
+            return build_clip_analysis_payload(
+                resolved_cache,
+                clip_id,
+                tonic_hz=tonic_hz,
+                max_points=max_points,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to load clip analysis: {exc}") from exc
+
+    @router.get("/clips/{clip_id}/audio/{stem}")
+    async def stream_clip_audio(clip_id: str, stem: str, request: Request) -> StreamingResponse:
+        _validate_clip_id(clip_id, resolved_cache)
+        stem_file = resolve_stem_file(resolved_cache, clip_id, stem)
+        if stem_file is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Audio stem '{stem}' not found for clip '{clip_id}'. Use original, vocal, or violin.",
+            )
+        return _build_range_response(stem_file, request.headers.get("range"))
+
+    @router.post("/clips/{clip_id}/phrase_metrics")
+    async def post_phrase_metrics(clip_id: str, body: PhraseMetricsRequest) -> dict[str, Any]:
+        _validate_clip_id(clip_id, resolved_cache)
+        if body.end_s <= body.start_s:
+            raise HTTPException(status_code=422, detail="end_s must be strictly greater than start_s.")
+        try:
+            return compute_phrase_metrics_payload(
+                resolved_cache,
+                clip_id,
+                body.start_s,
+                body.end_s,
+                tonic_hz=body.tonic_hz,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _run_pipeline_sync(job_id: str, req: AnalyzeClipRequest) -> None:
+        job = jobs[job_id]
+        t_start = time.perf_counter()
+        store = CacheStore(resolved_cache)
+
+        def _set_stage(stage: str, message: str, progress: int) -> None:
+            job["stage"] = stage
+            job["message"] = message
+            job["progress_pct"] = progress
+            job["elapsed_s"] = round(time.perf_counter() - t_start, 2)
+
+        with tempfile.TemporaryDirectory(prefix="swarascope_job_") as work_dir:
+            work_path = Path(work_dir)
+            _set_stage("ingest", f"Downloading clip slice {req.start}–{req.end} via yt-dlp + ffmpeg…", 10)
+            start_s = parse_timestamp_to_seconds(req.start)
+            end_s = parse_timestamp_to_seconds(req.end)
+            mix_wav = work_path / "mix.wav"
+            download_youtube_clip(req.url, start_s, end_s, mix_wav, sample_rate=44100, channels=2)
+            mix_clip = load_wav(mix_wav)
+            mix_sha256 = compute_file_sha256(mix_wav)
+
+            run_key = compute_run_key(
+                {
+                    "mix_sha256": mix_sha256,
+                    "vocal_model": DEFAULT_VOCAL_MODEL,
+                    "percussion_model": DEFAULT_PERCUSSION_MODEL,
+                    "manual_tonic_hz": req.tonic_hz,
+                    "manual_kattai": req.kattai,
+                    "engine_version": CORE_VERSION,
+                }
+            )
+            if store.has_complete_run(run_key):
+                job["clip_id"] = run_key
+                _set_stage("completed", "Loaded identical clip from SHA-256 cache.", 100)
+                return
+
+            _set_stage("separation", "Running VRAM-guarded BS-Roformer + Demucs + Tanpura comb…", 35)
+            sep_cfg = SeparationConfig(
+                model_dir=resolved_models,
+                vocal_model=DEFAULT_VOCAL_MODEL,
+                percussion_model=DEFAULT_PERCUSSION_MODEL,
+                use_autocast=True,
+                batch_size=1,
+                vram_budget_gb=DEFAULT_VRAM_BUDGET_GB,
+            )
+            sep_res = separate_stems(
+                mix_wav,
+                work_path / "stems",
+                manual_tonic_hz=req.tonic_hz,
+                manual_kattai=req.kattai,
+                config=sep_cfg,
+            )
+
+            _set_stage("pitch_extraction", "Extracting dual-voice continuous f0 via torchfcpe…", 75)
+            vocal_clip = load_wav(sep_res.vocal_path)
+            violin_clip = load_wav(sep_res.violin_path)
+            release_vram()
+            reset_vram_peak()
+            vocal_curve, violin_curve = extract_dual_voice_pitch(
+                vocal_clip.samples,
+                violin_clip.samples,
+                vocal_clip.sample_rate,
+                sep_res.tonic.tonic_hz,
+            )
+            pitch_vram = snapshot_vram("pitch_extraction", budget_gb=DEFAULT_VRAM_BUDGET_GB)
+            release_vram()
+
+            _set_stage("gamaka_analysis", "Computing Savitzky-Golay kinematics, kampita & DTW lag…", 88)
+            vocal_kin = compute_pitch_kinematics(vocal_curve.times_s, vocal_curve.cents, vocal_curve.voiced)
+            violin_kin = compute_pitch_kinematics(violin_curve.times_s, violin_curve.cents, violin_curve.voiced)
+            vocal_kampita = analyze_kampita(vocal_curve.times_s, vocal_curve.cents, vocal_curve.voiced)
+            violin_kampita = analyze_kampita(violin_curve.times_s, violin_curve.cents, violin_curve.voiced)
+            shadowing = compute_shadowing_lag(
+                vocal_curve.times_s,
+                vocal_curve.cents,
+                vocal_curve.voiced,
+                violin_curve.times_s,
+                violin_curve.cents,
+                violin_curve.voiced,
+            )
+
+            _set_stage("cache_persist", "Persisting FLAC stems, Parquet curves, and JSON metadata…", 95)
+            cached_stems = {
+                "mix": str(store.save_stem_from_file(run_key, "mix", mix_wav, audio_format="flac")),
+                "vocal": str(store.save_stem_from_file(run_key, "vocal", sep_res.vocal_path, audio_format="flac")),
+                "instrumental": str(store.save_stem_from_file(run_key, "instrumental", sep_res.instrumental_path, audio_format="flac")),
+                "violin": str(store.save_stem_from_file(run_key, "violin", sep_res.violin_path, audio_format="flac")),
+            }
+            parquet_path = store.save_pitch_curves(
+                run_key,
+                vocal_curve,
+                violin_curve,
+                vocal_kinematics=vocal_kin,
+                violin_kinematics=violin_kin,
+            )
+
+            stage_vram_report = {
+                stg: {
+                    "peak_allocated_mb": round(snap.peak_allocated_mb, 2),
+                    "peak_allocated_gb": round(snap.peak_allocated_gb, 3),
+                    "peak_reserved_gb": round(snap.peak_reserved_gb, 3),
+                    "within_budget": snap.within_budget,
+                }
+                for stg, snap in sep_res.stage_vram.items()
+            }
+            stage_vram_report["pitch_extraction"] = {
+                "peak_allocated_mb": round(pitch_vram.peak_allocated_mb, 2),
+                "peak_allocated_gb": round(pitch_vram.peak_allocated_gb, 3),
+                "peak_reserved_gb": round(pitch_vram.peak_reserved_gb, 3),
+                "within_budget": pitch_vram.within_budget,
+            }
+            overall_peak_gb = max((float(v["peak_allocated_gb"]) for v in stage_vram_report.values()), default=0.0)
+
+            metadata = {
+                "created_utc": datetime.now(timezone.utc).isoformat(),
+                "source": {
+                    "url": req.url,
+                    "wav": None,
+                    "start_s": start_s,
+                    "end_s": end_s,
+                    "duration_s": round(mix_clip.duration_s, 3),
+                    "sample_rate": mix_clip.sample_rate,
+                    "mix_sha256": mix_sha256,
+                },
+                "device": {
+                    "overall_peak_allocated_gb": round(overall_peak_gb, 3),
+                    "vram_budget_gb": DEFAULT_VRAM_BUDGET_GB,
+                    "vram_spillover": overall_peak_gb >= DEFAULT_VRAM_BUDGET_GB,
+                },
+                "tonic": {
+                    "tonic_hz": round(sep_res.tonic.tonic_hz, 3),
+                    "note_name": sep_res.tonic.note_name,
+                    "kattai": sep_res.tonic.kattai,
+                    "cent_offset_from_12tet": round(sep_res.tonic.cent_offset_from_12tet, 2),
+                    "confidence": round(sep_res.tonic.confidence, 4),
+                    "method": sep_res.tonic.method,
+                },
+                "pitch_coverage": {
+                    "frames": int(vocal_curve.times_s.shape[0]),
+                    "vocal_voiced_pct": round(vocal_curve.voiced_percent, 2),
+                    "violin_voiced_pct": round(violin_curve.voiced_percent, 2),
+                },
+                "gamaka": {
+                    "vocal_kampita_rate_hz": round(vocal_kampita.oscillation_rate_hz, 3),
+                    "vocal_kampita_p2p_cents": round(vocal_kampita.peak_to_peak_cents, 2),
+                    "violin_kampita_rate_hz": round(violin_kampita.oscillation_rate_hz, 3),
+                    "violin_kampita_p2p_cents": round(violin_kampita.peak_to_peak_cents, 2),
+                    "shadowing_lag_ms": None if shadowing.aligned_frames == 0 else round(shadowing.lag_ms, 2),
+                    "shadowing_lag_std_ms": None if shadowing.aligned_frames == 0 else round(shadowing.lag_std_ms, 2),
+                    "shadowing_octave_shift_cents": shadowing.octave_shift_cents,
+                    "shadowing_dtw_distance_cents": None if shadowing.aligned_frames == 0 else round(shadowing.dtw_distance_cents, 2),
+                    "shadowing_aligned_frames": shadowing.aligned_frames,
+                },
+                "stage_timings_s": {k: round(v, 3) for k, v in sep_res.stage_timings_s.items()},
+                "stage_vram": stage_vram_report,
+                "artifacts": {
+                    "stems": cached_stems,
+                    "pitch_curves_parquet": str(parquet_path),
+                },
+            }
+            store.save_metadata(run_key, metadata)
+            job["clip_id"] = run_key
+            job["peak_vram_gb"] = round(overall_peak_gb, 3)
+            _set_stage("completed", "Analysis complete and cached.", 100)
+
+    async def _run_job_guarded(job_id: str, req: AnalyzeClipRequest) -> None:
+        job = jobs[job_id]
+        try:
+            async with gpu_lock:
+                job["status"] = "running"
+                await asyncio.to_thread(_run_pipeline_sync, job_id, req)
+                job["status"] = "completed"
+        except Exception as exc:
+            job["status"] = "failed"
+            job["stage"] = "failed"
+            job["error"] = str(exc)
+            job["message"] = f"Job failed: {exc}"
+
+    @router.post("/analyze", status_code=202)
+    async def post_analyze(req: AnalyzeClipRequest) -> dict[str, Any]:
+        try:
+            start_s = parse_timestamp_to_seconds(req.start)
+            end_s = parse_timestamp_to_seconds(req.end)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if end_s <= start_s:
+            raise HTTPException(status_code=422, detail="Clip end timestamp must be greater than start.")
+        if (end_s - start_s) > 300.0:
+            raise HTTPException(status_code=422, detail="Clip duration exceeds 300s safety limit for local GPU.")
+
+        job_id = uuid.uuid4().hex[:12]
+        jobs[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "message": "Waiting for RTX 3060 GPU lock…",
+            "progress_pct": 0,
+            "elapsed_s": 0.0,
+            "clip_id": None,
+            "peak_vram_gb": None,
+            "error": None,
+            "request": req.model_dump(),
+        }
+        asyncio.create_task(_run_job_guarded(job_id, req))
+        return {"job_id": job_id, "status": "queued"}
+
+    @router.get("/jobs/{job_id}")
+    async def get_job_status(job_id: str) -> dict[str, Any]:
+        if job_id not in jobs:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return jobs[job_id]
+
+    return router

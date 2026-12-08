@@ -1,0 +1,269 @@
+"""FastAPI TestClient tests for the SwaraScope v0.1 Interactive Visual Workbench."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import REPO_ROOT, create_app
+from core.cache import CacheStore, compute_run_key
+from core.gamaka import compute_pitch_kinematics
+from core.pitch import PitchCurve
+
+SR = 44100
+FIXTURE_TONIC_HZ = 138.59
+
+
+@pytest.fixture(scope="module")
+def fixture_cache_and_client(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str, TestClient]:
+    """Build a self-contained cached clip fixture with FLAC stems, Parquet curves & JSON metadata."""
+    cache_root = tmp_path_factory.mktemp("swarascope_api_cache")
+    store = CacheStore(cache_root)
+    run_key = compute_run_key({"fixture": "api_workbench_test", "tonic_hz": FIXTURE_TONIC_HZ})
+
+    duration_s = 4.0
+    n_samples = int(duration_s * SR)
+    t_audio = np.arange(n_samples, dtype=np.float64) / float(SR)
+
+    vocal_wav = (0.45 * np.sin(2.0 * np.pi * FIXTURE_TONIC_HZ * t_audio)).astype(np.float32)
+    violin_wav = (0.35 * np.sin(2.0 * np.pi * (FIXTURE_TONIC_HZ * 1.25) * t_audio)).astype(np.float32)
+    mix_wav = (0.5 * vocal_wav + 0.5 * violin_wav).astype(np.float32)
+
+    store.save_stem(run_key, "mix", mix_wav, SR, audio_format="flac")
+    store.save_stem(run_key, "vocal", vocal_wav, SR, audio_format="flac")
+    store.save_stem(run_key, "violin", violin_wav, SR, audio_format="flac")
+
+    # Build deterministic 10 ms pitch curves with a 5.5 Hz +/-85c kampita and 250 ms shadowing lag
+    times = np.arange(0.0, duration_s + 1e-9, 0.01, dtype=np.float64)
+    v_voiced = (times >= 0.2) & (times <= 3.5)
+    a_voiced = (times >= 0.45) & (times <= 3.75)
+
+    v_cents = np.where(v_voiced, 300.0 + 85.0 * np.sin(2.0 * np.pi * 5.5 * (times - 0.2)), np.nan)
+    a_cents = np.where(a_voiced, 300.0 + 85.0 * np.sin(2.0 * np.pi * 5.5 * (times - 0.45)), np.nan)
+
+    v_f0 = np.where(v_voiced, FIXTURE_TONIC_HZ * np.power(2.0, np.nan_to_num(v_cents) / 1200.0), np.nan)
+    a_f0 = np.where(a_voiced, FIXTURE_TONIC_HZ * np.power(2.0, np.nan_to_num(a_cents) / 1200.0), np.nan)
+
+    vocal_curve = PitchCurve(times_s=times, f0_hz=v_f0, cents=v_cents, voiced=v_voiced, tonic_hz=FIXTURE_TONIC_HZ)
+    violin_curve = PitchCurve(times_s=times, f0_hz=a_f0, cents=a_cents, voiced=a_voiced, tonic_hz=FIXTURE_TONIC_HZ)
+
+    v_kin = compute_pitch_kinematics(times, v_cents, v_voiced)
+    a_kin = compute_pitch_kinematics(times, a_cents, a_voiced)
+    store.save_pitch_curves(run_key, vocal_curve, violin_curve, vocal_kinematics=v_kin, violin_kinematics=a_kin)
+
+    store.save_metadata(
+        run_key,
+        {
+            "created_utc": "2026-12-08T00:00:00+00:00",
+            "source": {
+                "url": "https://www.youtube.com/watch?v=-MJ06Vu688k",
+                "wav": None,
+                "start_s": 28.0,
+                "end_s": 32.0,
+                "duration_s": duration_s,
+                "sample_rate": SR,
+            },
+            "tonic": {
+                "tonic_hz": FIXTURE_TONIC_HZ,
+                "note_name": "C#3",
+                "kattai": "1.5 kattai (C#)",
+                "cent_offset_from_12tet": 0.0,
+                "confidence": 0.95,
+                "method": "fixture",
+            },
+            "pitch_coverage": {
+                "frames": int(times.shape[0]),
+                "vocal_voiced_pct": round(vocal_curve.voiced_percent, 2),
+                "violin_voiced_pct": round(violin_curve.voiced_percent, 2),
+            },
+            "gamaka": {
+                "shadowing_lag_ms": 250.0,
+                "shadowing_dtw_distance_cents": 10.0,
+            },
+        },
+    )
+
+    app = create_app(cache_dir=cache_root, model_dir=cache_root / "models")
+    client = TestClient(app)
+    return cache_root, run_key, client
+
+
+def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
+    _, _, client = fixture_cache_and_client
+
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "text/html" in res.headers["content-type"]
+    assert "SwaraScope" in res.text
+    assert "swaraCanvas" in res.text
+    assert "kdeCanvas" in res.text
+    assert "phaseCanvas" in res.text
+
+    for asset in ("styles.css", "canvas.js", "audio.js", "microscope.js"):
+        asset_res = client.get(f"/static/{asset}")
+        assert asset_res.status_code == 200, f"Static asset {asset} failed with {asset_res.status_code}"
+        assert len(asset_res.content) > 100
+
+
+def test_list_clips_and_analysis_with_live_tonic_nudge(
+    fixture_cache_and_client: tuple[Path, str, TestClient],
+) -> None:
+    _, clip_id, client = fixture_cache_and_client
+
+    res_list = client.get("/api/clips")
+    assert res_list.status_code == 200
+    payload = res_list.json()
+    assert payload["count"] == 1
+    clip = payload["clips"][0]
+    assert clip["clip_id"] == clip_id
+    assert clip["kattai"] == "1.5 kattai (C#)"
+    assert clip["duration_s"] == pytest.approx(4.0)
+
+    # Full analysis
+    res_base = client.get(f"/api/clips/{clip_id}/analysis")
+    assert res_base.status_code == 200
+    base = res_base.json()
+    assert len(base["time_s"]) == 401
+    assert len(base["vocal"]["cents"]) == 401
+    assert len(base["vocal"]["rms"]) == 401
+    assert len(base["vocal"]["confidence"]) == 401
+    assert len(base["kde"]["grid_cents"]) == len(base["kde"]["vocal_density"])
+    assert max(base["kde"]["vocal_density"]) == pytest.approx(1.0, abs=1e-3)
+
+    # Live shruti nudge (+100 cents higher tonic => cents should shift by -100 cents)
+    nudged_tonic_hz = FIXTURE_TONIC_HZ * (2.0 ** (100.0 / 1200.0))
+    res_nudge = client.get(f"/api/clips/{clip_id}/analysis", params={"tonic_hz": nudged_tonic_hz})
+    assert res_nudge.status_code == 200
+    nudged = res_nudge.json()
+    assert nudged["tonic"]["effective_hz"] == pytest.approx(nudged_tonic_hz, rel=1e-3)
+
+    # Compare a voiced interior frame (index 100 = 1.00s)
+    c_base = base["vocal"]["cents"][100]
+    c_nudged = nudged["vocal"]["cents"][100]
+    assert c_base is not None and c_nudged is not None
+    assert (c_nudged - c_base) == pytest.approx(-100.0, abs=0.2)
+
+    # Downsampled query
+    res_ds = client.get(f"/api/clips/{clip_id}/analysis", params={"max_points": 150})
+    assert res_ds.status_code == 200
+    assert len(res_ds.json()["time_s"]) <= 150
+
+
+def test_phrase_metrics_endpoint(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
+    _, clip_id, client = fixture_cache_and_client
+
+    res = client.post(
+        f"/api/clips/{clip_id}/phrase_metrics",
+        json={"start_s": 0.5, "end_s": 3.4, "tonic_hz": FIXTURE_TONIC_HZ},
+    )
+    assert res.status_code == 200
+    m = res.json()
+
+    assert abs(m["vocal"]["kampita_rate_hz"] - 5.5) <= 0.2
+    assert m["vocal"]["peak_to_peak_cents"] > 140.0
+    assert m["vocal"]["anchor_cents"] is not None
+    assert m["vocal"]["crest_cents"] > m["vocal"]["trough_cents"]
+    assert len(m["vocal"]["phase_portrait"]) > 50
+    assert {"t", "c", "dc_dt"}.issubset(m["vocal"]["phase_portrait"][0].keys())
+    assert len(m["kde"]["vocal_density"]) == len(m["kde"]["grid_cents"])
+    assert m["shadowing"]["lag_ms"] == pytest.approx(250.0, abs=25.0)
+
+    # Invalid window returns 422
+    bad = client.post(
+        f"/api/clips/{clip_id}/phrase_metrics",
+        json={"start_s": 3.0, "end_s": 2.0},
+    )
+    assert bad.status_code == 422
+
+
+def test_audio_streaming_and_http_range_206(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
+    cache_root, clip_id, client = fixture_cache_and_client
+    mix_disk = (cache_root / clip_id / "stems" / "mix.flac").read_bytes()
+
+    # Full 200 stream for original, vocal, violin
+    for stem in ("original", "vocal", "violin"):
+        res_full = client.get(f"/api/clips/{clip_id}/audio/{stem}")
+        assert res_full.status_code == 200
+        assert res_full.headers["accept-ranges"] == "bytes"
+        assert "audio/flac" in res_full.headers["content-type"]
+        assert len(res_full.content) > 0
+
+    # Partial 206 Range request
+    res_part = client.get(
+        f"/api/clips/{clip_id}/audio/original",
+        headers={"Range": "bytes=0-1023"},
+    )
+    assert res_part.status_code == 206
+    assert res_part.headers["content-range"] == f"bytes 0-1023/{len(mix_disk)}"
+    assert int(res_part.headers["content-length"]) == 1024
+    assert res_part.content == mix_disk[:1024]
+
+    # Suffix 206 Range request
+    res_tail = client.get(
+        f"/api/clips/{clip_id}/audio/original",
+        headers={"Range": "bytes=-256"},
+    )
+    assert res_tail.status_code == 206
+    assert len(res_tail.content) == 256
+    assert res_tail.content == mix_disk[-256:]
+
+    # Out-of-bounds Range -> 416
+    res_oob = client.get(
+        f"/api/clips/{clip_id}/audio/original",
+        headers={"Range": f"bytes={len(mix_disk) + 100}-"},
+    )
+    assert res_oob.status_code == 416
+
+    # Invalid stem -> 404
+    assert client.get(f"/api/clips/{clip_id}/audio/mridangam").status_code == 404
+
+
+def test_analyze_validation_and_missing_job(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
+    _, _, client = fixture_cache_and_client
+
+    bad_req = client.post(
+        "/api/analyze",
+        json={"url": "https://www.youtube.com/watch?v=-MJ06Vu688k", "start": "00:01:00", "end": "00:00:30"},
+    )
+    assert bad_req.status_code == 422
+
+    assert client.get("/api/jobs/nonexistent123").status_code == 404
+
+
+def test_real_cached_slices_if_present() -> None:
+    """When local .cache/ contains the benchmarked Shanmukhapriya slices, verify live endpoints against them."""
+    local_cache = REPO_ROOT / ".cache"
+    if not local_cache.is_dir():
+        pytest.skip("No local .cache/ directory present.")
+
+    app = create_app(cache_dir=local_cache)
+    client = TestClient(app)
+    clips_res = client.get("/api/clips")
+    assert clips_res.status_code == 200
+    clips = clips_res.json()["clips"]
+    if not clips:
+        pytest.skip("Local .cache/ has no completed clips.")
+
+    first_id = clips[0]["clip_id"]
+    an_res = client.get(f"/api/clips/{first_id}/analysis")
+    assert an_res.status_code == 200
+    an = an_res.json()
+    assert an["frames"] > 100
+    assert math.isfinite(an["tonic"]["detected_hz"])
+
+    d0 = an["view_defaults"]["default_phrase_start_s"]
+    d1 = an["view_defaults"]["default_phrase_end_s"]
+    pm_res = client.post(f"/api/clips/{first_id}/phrase_metrics", json={"start_s": d0, "end_s": d1})
+    assert pm_res.status_code == 200
+    assert len(pm_res.json()["kde"]["grid_cents"]) > 100
+
+    rng_res = client.get(
+        f"/api/clips/{first_id}/audio/vocal",
+        headers={"Range": "bytes=0-2047"},
+    )
+    assert rng_res.status_code == 206
+    assert len(rng_res.content) == 2048

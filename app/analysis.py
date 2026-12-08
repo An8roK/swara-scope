@@ -1,0 +1,557 @@
+"""Backend analysis helpers bridging SwaraScope core/ artifacts to the Workbench API.
+
+Computes on-the-fly 10 ms loudness/RMS envelopes from cached stems, fast
+histogram-smoothed Gaussian KDE curves, live shruti cent re-centering, and
+selected-window gamaka microscope diagnostics using ``core/gamaka/``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import soundfile as sf
+from scipy.ndimage import gaussian_filter1d
+
+from core.gamaka import (
+    analyze_kampita,
+    compute_pitch_kinematics,
+    compute_shadowing_lag,
+)
+from core.ingest import format_timestamp
+from core.pitch import hz_to_note_and_kattai
+
+# Known reference concert titles for clean display in the Clip Drawer
+_KNOWN_YOUTUBE_TITLES: dict[str, str] = {
+    "-MJ06Vu688k": "Abhishek Raghuram + Akkarai Subhalakshmi — Raga Shanmukhapriya",
+}
+
+KDE_MIN_CENTS = -600.0
+KDE_MAX_CENTS = 2400.0
+KDE_STEP_CENTS = 5.0
+KDE_GRID_CENTS = np.arange(KDE_MIN_CENTS, KDE_MAX_CENTS + 1e-6, KDE_STEP_CENTS, dtype=np.float64)
+
+
+def _extract_youtube_id(url: str | None) -> str | None:
+    if not url:
+        return None
+    for marker in ("v=", "youtu.be/", "/embed/", "/shorts/"):
+        if marker in url:
+            tail = url.split(marker, 1)[1]
+            vid = tail.split("&", 1)[0].split("?", 1)[0].split("/", 1)[0]
+            if vid:
+                return vid
+    return None
+
+
+def _build_clip_title(meta: dict[str, Any], clip_id: str) -> tuple[str, str]:
+    """Return ``(title, slice_label)`` for display in the workbench clip selector."""
+    source = meta.get("source") or {}
+    url = source.get("url")
+    wav = source.get("wav")
+    start_s = source.get("start_s")
+    end_s = source.get("end_s")
+
+    if start_s is not None and end_s is not None:
+        slice_label = f"{format_timestamp(float(start_s))}–{format_timestamp(float(end_s))}"
+    else:
+        dur = float(source.get("duration_s") or 0.0)
+        slice_label = f"00:00:00–{format_timestamp(dur)}"
+
+    vid = _extract_youtube_id(url)
+    if vid and vid in _KNOWN_YOUTUBE_TITLES:
+        base_title = _KNOWN_YOUTUBE_TITLES[vid]
+    elif vid:
+        base_title = f"YouTube ({vid})"
+    elif wav:
+        base_title = Path(str(wav)).stem
+    else:
+        base_title = f"Clip {clip_id[:8]}"
+
+    return base_title, slice_label
+
+
+def list_cached_clips(cache_dir: Path) -> list[dict[str, Any]]:
+    """Scan ``cache_dir`` for completed SwaraScope runs and return sorted summaries."""
+    if not cache_dir.is_dir():
+        return []
+
+    clips: list[dict[str, Any]] = []
+    for run_dir in cache_dir.iterdir():
+        if not run_dir.is_dir():
+            continue
+        meta_path = run_dir / "metadata.json"
+        parquet_path = run_dir / "pitch_curves.parquet"
+        if not (meta_path.is_file() and parquet_path.is_file()):
+            continue
+
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+
+        clip_id = run_dir.name
+        title, slice_label = _build_clip_title(meta, clip_id)
+        source = meta.get("source") or {}
+        tonic = meta.get("tonic") or {}
+        coverage = meta.get("pitch_coverage") or {}
+        gamaka = meta.get("gamaka") or {}
+        stems_dir = run_dir / "stems"
+        available_stems = sorted(p.stem for p in stems_dir.iterdir() if p.is_file()) if stems_dir.is_dir() else []
+
+        clips.append(
+            {
+                "clip_id": clip_id,
+                "title": title,
+                "slice_label": slice_label,
+                "display_label": f"{title} [{slice_label}]",
+                "url": source.get("url"),
+                "wav": source.get("wav"),
+                "start_s": source.get("start_s"),
+                "end_s": source.get("end_s"),
+                "duration_s": float(source.get("duration_s") or 0.0),
+                "tonic_hz": float(tonic.get("tonic_hz") or 138.59),
+                "note_name": tonic.get("note_name") or "C#3",
+                "kattai": tonic.get("kattai") or "1.5 kattai (C#)",
+                "tonic_confidence": float(tonic.get("confidence") or 0.0),
+                "cent_offset_from_12tet": float(tonic.get("cent_offset_from_12tet") or 0.0),
+                "vocal_voiced_pct": float(coverage.get("vocal_voiced_pct") or 0.0),
+                "violin_voiced_pct": float(coverage.get("violin_voiced_pct") or 0.0),
+                "shadowing_lag_ms": gamaka.get("shadowing_lag_ms"),
+                "shadowing_dtw_distance_cents": gamaka.get("shadowing_dtw_distance_cents"),
+                "available_stems": available_stems,
+                "created_utc": meta.get("created_utc"),
+            }
+        )
+
+    # Sort deterministically so Slice 1 (earliest start_s on the Shanmukhapriya concert) loads first
+    clips.sort(
+        key=lambda c: (
+            0 if _extract_youtube_id(c.get("url")) in _KNOWN_YOUTUBE_TITLES else 1,
+            float(c["start_s"]) if c.get("start_s") is not None else 1e9,
+            c.get("created_utc") or "",
+            c["clip_id"],
+        )
+    )
+    return clips
+
+
+def resolve_stem_file(cache_dir: Path, clip_id: str, stem: str) -> Path | None:
+    """Resolve an API stem name (``original``, ``vocal``, ``violin``, ``instrumental``) on disk."""
+    canonical = "mix" if stem.lower() == "original" else stem.lower()
+    if canonical not in {"mix", "vocal", "violin", "instrumental"}:
+        return None
+    stems_dir = cache_dir / clip_id / "stems"
+    if not stems_dir.is_dir():
+        return None
+    for ext in (".flac", ".wav"):
+        candidate = stems_dir / f"{canonical}{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+@lru_cache(maxsize=64)
+def _cached_rms_envelope(
+    stem_path_str: str,
+    mtime_ns: int,
+    n_frames: int,
+    hop_s: float,
+) -> tuple[float, ...]:
+    """Compute and memoize a normalized [0, 1] perceptual 10 ms loudness envelope."""
+    samples, sr = sf.read(stem_path_str, dtype="float32", always_2d=False)
+    if samples.ndim > 1:
+        mono = np.mean(samples, axis=1, dtype=np.float32)
+    else:
+        mono = np.asarray(samples, dtype=np.float32)
+
+    if mono.size == 0 or n_frames <= 0:
+        return tuple(0.0 for _ in range(max(0, n_frames)))
+
+    hop_samples = max(1, int(round(hop_s * sr)))
+    win_samples = max(hop_samples, int(round(0.030 * sr)))  # 30 ms sliding RMS window
+    sq = mono.astype(np.float64) ** 2
+    csum = np.concatenate(([0.0], np.cumsum(sq)))
+
+    centers = (np.arange(n_frames, dtype=np.int64) * hop_samples)
+    starts = np.clip(centers - win_samples // 2, 0, mono.size)
+    ends = np.clip(starts + win_samples, starts + 1, mono.size)
+    rms = np.sqrt(np.maximum(0.0, (csum[ends] - csum[starts]) / np.maximum(1, ends - starts)))
+
+    # Convert to perceptual dB scale mapped onto [0, 1] over a 48 dB dynamic range
+    peak = float(np.max(rms)) if rms.size else 0.0
+    if peak <= 1e-9:
+        return tuple(0.0 for _ in range(n_frames))
+
+    db_rel = 20.0 * np.log10(np.maximum(rms / peak, 1e-6))
+    norm = np.clip((db_rel + 48.0) / 48.0, 0.0, 1.0)
+    return tuple(round(float(x), 4) for x in norm)
+
+
+def compute_stem_rms_envelope(
+    stem_path: Path | None,
+    n_frames: int,
+    hop_s: float = 0.01,
+) -> np.ndarray:
+    """Return a float64 ``[0, 1]`` loudness envelope aligned with the 10 ms pitch grid."""
+    if stem_path is None or not stem_path.is_file():
+        return np.ones(n_frames, dtype=np.float64) * 0.5
+    stat = stem_path.stat()
+    values = _cached_rms_envelope(str(stem_path.resolve()), stat.st_mtime_ns, int(n_frames), float(hop_s))
+    return np.asarray(values, dtype=np.float64)
+
+
+def compute_voicing_confidence(voiced: np.ndarray, rms: np.ndarray) -> np.ndarray:
+    """Combine binary voicing mask and loudness into a smooth ``[0, 1]`` ribbon confidence."""
+    v = np.asarray(voiced, dtype=bool)
+    conf = np.where(v, np.clip(0.35 + 0.65 * rms, 0.0, 1.0), 0.0)
+    return conf
+
+
+def compute_kde_curve(
+    cents: np.ndarray,
+    voiced: np.ndarray,
+    *,
+    grid_cents: np.ndarray = KDE_GRID_CENTS,
+    bandwidth_cents: float = 16.0,
+) -> np.ndarray:
+    """Compute a normalized ``[0, 1]`` Gaussian pitch density curve on ``grid_cents``.
+
+    Uses fine 1-cent histogram binning followed by Gaussian smoothing (identical to
+    Gaussian KDE on the grid while running in < 0.5 ms for interactive loop dragging).
+    """
+    c = np.asarray(cents, dtype=np.float64)
+    v = np.asarray(voiced, dtype=bool) & np.isfinite(c)
+    valid = c[v]
+    if valid.size == 0:
+        return np.zeros_like(grid_cents, dtype=np.float64)
+
+    lo = float(grid_cents[0])
+    hi = float(grid_cents[-1])
+    fine_bins = int(round(hi - lo))
+    hist, edges = np.histogram(valid, bins=fine_bins, range=(lo, hi))
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    smoothed = gaussian_filter1d(hist.astype(np.float64), sigma=bandwidth_cents, mode="constant")
+    sampled = np.interp(grid_cents, centers, smoothed, left=0.0, right=0.0)
+    peak = float(np.max(sampled))
+    if peak > 1e-12:
+        sampled = sampled / peak
+    return sampled
+
+
+def _nan_to_none_list(arr: np.ndarray, decimals: int = 2) -> list[float | None]:
+    """Convert a float array to JSON-safe Python list replacing NaN/Inf with ``None``."""
+    out: list[float | None] = []
+    for val in arr:
+        f = float(val)
+        out.append(round(f, decimals) if math.isfinite(f) else None)
+    return out
+
+
+def _apply_tonic_shift(
+    cents: np.ndarray,
+    base_tonic_hz: float,
+    target_tonic_hz: float | None,
+) -> tuple[np.ndarray, float]:
+    """Shift cent curve when user live-nudges shruti without re-running GPU inference."""
+    if target_tonic_hz is None or target_tonic_hz <= 0.0 or abs(target_tonic_hz - base_tonic_hz) < 1e-6:
+        return cents, float(base_tonic_hz)
+    delta_cents = 1200.0 * math.log2(float(base_tonic_hz) / float(target_tonic_hz))
+    return cents + delta_cents, float(target_tonic_hz)
+
+
+def find_default_phrase_window(
+    df: pd.DataFrame,
+    window_s: float = 5.0,
+) -> tuple[float, float]:
+    """Select an expressive ~5 s default phrase with strong Vocal + Violin activity."""
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    if times.size < 2:
+        return 0.0, 0.0
+    duration_s = float(times[-1])
+    if duration_s <= window_s:
+        return 0.0, round(duration_s, 2)
+
+    dt_s = float(np.median(np.diff(times)))
+    win_frames = max(10, int(round(window_s / dt_s)))
+    vv = df["vocal_voiced"].to_numpy(dtype=bool)
+    av = df["violin_voiced"].to_numpy(dtype=bool)
+    v_vel = np.nan_to_num(df["vocal_velocity_cps"].to_numpy(dtype=np.float64), nan=0.0)
+
+    # Prefer windows where both voices are active and vocal pitch exhibits dynamic gamakas
+    activity = (
+        1.5 * (vv & av).astype(np.float64)
+        + 0.8 * vv.astype(np.float64)
+        + 0.4 * av.astype(np.float64)
+        + 0.4 * np.clip(np.abs(v_vel) / 2000.0, 0.0, 1.0)
+    )
+    csum = np.concatenate(([0.0], np.cumsum(activity)))
+    scores = csum[win_frames:] - csum[:-win_frames]
+    best_idx = int(np.argmax(scores))
+    start_s = float(times[best_idx])
+    end_s = min(duration_s, start_s + window_s)
+    return round(start_s, 2), round(end_s, 2)
+
+
+def build_clip_analysis_payload(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    tonic_hz: float | None = None,
+    max_points: int | None = None,
+) -> dict[str, Any]:
+    """Build full clip analysis payload for the Swara-Canvas & Intonation Fingerprint."""
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
+
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    n_frames = times.shape[0]
+    dt_s = float(np.median(np.diff(times))) if n_frames >= 2 else 0.01
+
+    vocal_cents_raw = df["vocal_cents"].to_numpy(dtype=np.float64)
+    violin_cents_raw = df["violin_cents"].to_numpy(dtype=np.float64)
+    vocal_smooth_raw = (
+        df["vocal_cents_smooth"].to_numpy(dtype=np.float64)
+        if "vocal_cents_smooth" in df.columns
+        else vocal_cents_raw
+    )
+    violin_smooth_raw = (
+        df["violin_cents_smooth"].to_numpy(dtype=np.float64)
+        if "violin_cents_smooth" in df.columns
+        else violin_cents_raw
+    )
+
+    vocal_cents, eff_tonic_hz = _apply_tonic_shift(vocal_cents_raw, base_tonic_hz, tonic_hz)
+    violin_cents, _ = _apply_tonic_shift(violin_cents_raw, base_tonic_hz, tonic_hz)
+    vocal_smooth, _ = _apply_tonic_shift(vocal_smooth_raw, base_tonic_hz, tonic_hz)
+    violin_smooth, _ = _apply_tonic_shift(violin_smooth_raw, base_tonic_hz, tonic_hz)
+
+    vocal_vel = (
+        df["vocal_velocity_cps"].to_numpy(dtype=np.float64)
+        if "vocal_velocity_cps" in df.columns
+        else np.zeros(n_frames, dtype=np.float64)
+    )
+    violin_vel = (
+        df["violin_velocity_cps"].to_numpy(dtype=np.float64)
+        if "violin_velocity_cps" in df.columns
+        else np.zeros(n_frames, dtype=np.float64)
+    )
+
+    vocal_voiced = df["vocal_voiced"].to_numpy(dtype=bool) & np.isfinite(vocal_cents)
+    violin_voiced = df["violin_voiced"].to_numpy(dtype=bool) & np.isfinite(violin_cents)
+
+    vocal_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "vocal"), n_frames, hop_s=dt_s)
+    violin_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "violin"), n_frames, hop_s=dt_s)
+    vocal_conf = compute_voicing_confidence(vocal_voiced, vocal_rms)
+    violin_conf = compute_voicing_confidence(violin_voiced, violin_rms)
+
+    # Full-clip KDE curves at full 10 ms resolution before optional decimation
+    vocal_kde = compute_kde_curve(vocal_cents, vocal_voiced)
+    violin_kde = compute_kde_curve(violin_cents, violin_voiced)
+
+    # Suggested default Y-axis framing
+    all_valid = np.concatenate([vocal_cents[vocal_voiced], violin_cents[violin_voiced]])
+    if all_valid.size >= 10:
+        y_lo = max(KDE_MIN_CENTS, math.floor((float(np.percentile(all_valid, 2.0)) - 140.0) / 100.0) * 100.0)
+        y_hi = min(KDE_MAX_CENTS, math.ceil((float(np.percentile(all_valid, 98.0)) + 140.0) / 100.0) * 100.0)
+        y_lo = min(y_lo, -150.0)
+        y_hi = max(y_hi, 1350.0)
+    else:
+        y_lo, y_hi = -200.0, 1500.0
+
+    default_start_s, default_end_s = find_default_phrase_window(df, window_s=5.0)
+
+    # Optional uniform decimation when caller requests fewer points
+    stride = 1
+    if max_points is not None and max_points > 0 and n_frames > max_points:
+        stride = max(1, int(math.ceil(n_frames / float(max_points))))
+
+    sl = slice(None, None, stride)
+    note_name, kattai, cent_offset = hz_to_note_and_kattai(eff_tonic_hz)
+    title, slice_label = _build_clip_title(meta, clip_id)
+
+    return {
+        "clip_id": clip_id,
+        "title": title,
+        "slice_label": slice_label,
+        "duration_s": float((meta.get("source") or {}).get("duration_s") or (times[-1] if n_frames else 0.0)),
+        "dt_s": round(dt_s * stride, 5),
+        "frames": int(times[sl].shape[0]),
+        "tonic": {
+            "detected_hz": round(base_tonic_hz, 3),
+            "effective_hz": round(eff_tonic_hz, 3),
+            "note_name": note_name,
+            "kattai": kattai,
+            "cent_offset_from_12tet": round(cent_offset, 2),
+            "confidence": float((meta.get("tonic") or {}).get("confidence") or 0.0),
+        },
+        "view_defaults": {
+            "y_min_cents": y_lo,
+            "y_max_cents": y_hi,
+            "default_phrase_start_s": default_start_s,
+            "default_phrase_end_s": default_end_s,
+        },
+        "time_s": [round(float(x), 4) for x in times[sl]],
+        "vocal": {
+            "cents": _nan_to_none_list(vocal_cents[sl], 2),
+            "cents_smooth": _nan_to_none_list(vocal_smooth[sl], 2),
+            "velocity_cps": _nan_to_none_list(vocal_vel[sl], 1),
+            "voiced": [bool(x) for x in vocal_voiced[sl]],
+            "confidence": [round(float(x), 3) for x in vocal_conf[sl]],
+            "rms": [round(float(x), 3) for x in vocal_rms[sl]],
+            "voiced_pct": round(100.0 * float(np.mean(vocal_voiced)), 2) if n_frames else 0.0,
+        },
+        "violin": {
+            "cents": _nan_to_none_list(violin_cents[sl], 2),
+            "cents_smooth": _nan_to_none_list(violin_smooth[sl], 2),
+            "velocity_cps": _nan_to_none_list(violin_vel[sl], 1),
+            "voiced": [bool(x) for x in violin_voiced[sl]],
+            "confidence": [round(float(x), 3) for x in violin_conf[sl]],
+            "rms": [round(float(x), 3) for x in violin_rms[sl]],
+            "voiced_pct": round(100.0 * float(np.mean(violin_voiced)), 2) if n_frames else 0.0,
+        },
+        "kde": {
+            "grid_cents": [round(float(x), 1) for x in KDE_GRID_CENTS],
+            "vocal_density": [round(float(x), 4) for x in vocal_kde],
+            "violin_density": [round(float(x), 4) for x in violin_kde],
+        },
+        "clip_gamaka": meta.get("gamaka") or {},
+        "source": meta.get("source") or {},
+    }
+
+
+def _summarize_voice_phrase(
+    times_s: np.ndarray,
+    cents: np.ndarray,
+    voiced: np.ndarray,
+) -> dict[str, Any]:
+    """Run core/gamaka kinematics & kampita metrics on a sliced phrase window."""
+    kin = compute_pitch_kinematics(times_s, cents, voiced)
+    kampita = analyze_kampita(times_s, cents, voiced)
+    valid_mask = voiced & np.isfinite(kin.cents_smooth) & np.isfinite(kin.velocity_cents_per_s)
+    valid_cents = kin.cents_smooth[valid_mask]
+    valid_vel = kin.velocity_cents_per_s[valid_mask]
+    valid_t = times_s[valid_mask]
+
+    if valid_cents.size > 0:
+        kde = compute_kde_curve(valid_cents, np.ones(valid_cents.size, dtype=bool))
+        anchor_cents = float(KDE_GRID_CENTS[int(np.argmax(kde))]) if float(np.max(kde)) > 0 else float(np.median(valid_cents))
+        crest_cents = float(np.percentile(valid_cents, 95.0))
+        trough_cents = float(np.percentile(valid_cents, 5.0))
+        median_cents = float(np.median(valid_cents))
+        max_speed_cps = float(np.percentile(np.abs(valid_vel), 95.0))
+    else:
+        kde = np.zeros_like(KDE_GRID_CENTS)
+        anchor_cents = None
+        crest_cents = None
+        trough_cents = None
+        median_cents = None
+        max_speed_cps = None
+
+    # Cap phase portrait points to keep JSON payload crisp on long windows
+    step = max(1, int(math.ceil(valid_cents.size / 900.0))) if valid_cents.size > 900 else 1
+    portrait = [
+        {
+            "t": round(float(t_val), 3),
+            "c": round(float(c_val), 2),
+            "dc_dt": round(float(v_val), 1),
+        }
+        for t_val, c_val, v_val in zip(valid_t[::step], valid_cents[::step], valid_vel[::step])
+    ]
+
+    return {
+        "voiced_frames": int(valid_cents.size),
+        "voiced_pct": round(100.0 * float(np.mean(voiced)), 2) if voiced.size else 0.0,
+        "kampita_rate_hz": round(float(kampita.oscillation_rate_hz), 3),
+        "peak_to_peak_cents": round(float(kampita.peak_to_peak_cents), 2),
+        "excursion_amplitude_cents": round(float(kampita.excursion_amplitude_cents), 2),
+        "is_kampita": bool(kampita.is_kampita),
+        "anchor_cents": None if anchor_cents is None else round(anchor_cents, 1),
+        "median_cents": None if median_cents is None else round(median_cents, 1),
+        "crest_cents": None if crest_cents is None else round(crest_cents, 1),
+        "trough_cents": None if trough_cents is None else round(trough_cents, 1),
+        "p95_speed_cps": None if max_speed_cps is None else round(max_speed_cps, 1),
+        "phase_portrait": portrait,
+        "kde_density": [round(float(x), 4) for x in kde],
+    }
+
+
+def compute_phrase_metrics_payload(
+    cache_dir: Path,
+    clip_id: str,
+    start_s: float,
+    end_s: float,
+    *,
+    tonic_hz: float | None = None,
+) -> dict[str, Any]:
+    """Compute exact Gamaka Microscope & Shadowing diagnostics on ``[start_s, end_s]``."""
+    if end_s <= start_s:
+        raise ValueError(f"end_s ({end_s}) must be strictly greater than start_s ({start_s}).")
+
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
+
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    mask = (times >= float(start_s)) & (times <= float(end_s))
+    if not np.any(mask):
+        raise ValueError(f"No pitch frames inside [{start_s:.2f}s, {end_s:.2f}s].")
+
+    t_win = times[mask]
+    vocal_c, eff_tonic_hz = _apply_tonic_shift(df["vocal_cents"].to_numpy(dtype=np.float64)[mask], base_tonic_hz, tonic_hz)
+    violin_c, _ = _apply_tonic_shift(df["violin_cents"].to_numpy(dtype=np.float64)[mask], base_tonic_hz, tonic_hz)
+    vocal_v = df["vocal_voiced"].to_numpy(dtype=bool)[mask] & np.isfinite(vocal_c)
+    violin_v = df["violin_voiced"].to_numpy(dtype=bool)[mask] & np.isfinite(violin_c)
+
+    vocal_summary = _summarize_voice_phrase(t_win, vocal_c, vocal_v)
+    violin_summary = _summarize_voice_phrase(t_win, violin_c, violin_v)
+
+    # Local DTW shadowing lag on the selected phrase window
+    window_dur_ms = max(200.0, (float(end_s) - float(start_s)) * 1000.0)
+    max_lag_ms = min(1500.0, 0.45 * window_dur_ms)
+    shadow = compute_shadowing_lag(
+        t_win,
+        vocal_c,
+        vocal_v,
+        t_win,
+        violin_c,
+        violin_v,
+        max_lag_ms=max_lag_ms,
+    )
+
+    note_name, kattai, cent_offset = hz_to_note_and_kattai(eff_tonic_hz)
+
+    return {
+        "clip_id": clip_id,
+        "start_s": round(float(start_s), 3),
+        "end_s": round(float(end_s), 3),
+        "duration_s": round(float(end_s - start_s), 3),
+        "tonic": {
+            "effective_hz": round(eff_tonic_hz, 3),
+            "note_name": note_name,
+            "kattai": kattai,
+            "cent_offset_from_12tet": round(cent_offset, 2),
+        },
+        "vocal": {k: v for k, v in vocal_summary.items() if k != "kde_density"},
+        "violin": {k: v for k, v in violin_summary.items() if k != "kde_density"},
+        "kde": {
+            "grid_cents": [round(float(x), 1) for x in KDE_GRID_CENTS],
+            "vocal_density": vocal_summary["kde_density"],
+            "violin_density": violin_summary["kde_density"],
+        },
+        "shadowing": {
+            "lag_ms": None if shadow.aligned_frames == 0 or not math.isfinite(shadow.lag_ms) else round(float(shadow.lag_ms), 1),
+            "lag_std_ms": None if shadow.aligned_frames == 0 or not math.isfinite(shadow.lag_std_ms) else round(float(shadow.lag_std_ms), 1),
+            "dtw_distance_cents": None if shadow.aligned_frames == 0 or not math.isfinite(shadow.dtw_distance_cents) else round(float(shadow.dtw_distance_cents), 1),
+            "octave_shift_cents": float(shadow.octave_shift_cents),
+            "aligned_frames": int(shadow.aligned_frames),
+        },
+    }

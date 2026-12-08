@@ -1,0 +1,847 @@
+/**
+ * SwaraScope 60 FPS Dual-Ribbon Swara-Canvas & Locked Y-Axis Intonation Fingerprint (KDE)
+ */
+
+const SWARA_12TET = [
+  { cents: 0, label: "S", anchor: true },
+  { cents: 100, label: "R1" },
+  { cents: 200, label: "R2" },
+  { cents: 300, label: "G2" },
+  { cents: 400, label: "G3" },
+  { cents: 500, label: "M1" },
+  { cents: 600, label: "M2" },
+  { cents: 700, label: "P", anchor: true },
+  { cents: 800, label: "D1" },
+  { cents: 900, label: "D2" },
+  { cents: 1000, label: "N2" },
+  { cents: 1100, label: "N3" },
+];
+
+// Standard 22-Shruti Just Intonation offsets within an octave (cents)
+const SHRUTI_22_JI = [
+  { cents: 0, label: "S", swara12: 0, anchor: true },
+  { cents: 90.2, label: "R1⁻", swara12: 100 },
+  { cents: 111.7, label: "R1⁺", swara12: 100 },
+  { cents: 182.4, label: "R2⁻", swara12: 200 },
+  { cents: 203.9, label: "R2⁺", swara12: 200 },
+  { cents: 294.1, label: "G2⁻", swara12: 300 },
+  { cents: 315.6, label: "G2⁺", swara12: 300 },
+  { cents: 386.3, label: "G3⁻", swara12: 400 },
+  { cents: 407.8, label: "G3⁺", swara12: 400 },
+  { cents: 498.0, label: "M1⁻", swara12: 500 },
+  { cents: 519.6, label: "M1⁺", swara12: 500 },
+  { cents: 590.2, label: "M2⁻", swara12: 600 },
+  { cents: 611.7, label: "M2⁺", swara12: 600 },
+  { cents: 702.0, label: "P", swara12: 700, anchor: true },
+  { cents: 792.2, label: "D1⁻", swara12: 800 },
+  { cents: 813.7, label: "D1⁺", swara12: 800 },
+  { cents: 884.4, label: "D2⁻", swara12: 900 },
+  { cents: 905.9, label: "D2⁺", swara12: 900 },
+  { cents: 996.1, label: "N2⁻", swara12: 1000 },
+  { cents: 1017.6, label: "N2⁺", swara12: 1000 },
+  { cents: 1088.3, label: "N3⁻", swara12: 1100 },
+  { cents: 1109.8, label: "N3⁺", swara12: 1100 },
+];
+
+const RAGA_PRESETS = {
+  none: null,
+  shanmukhapriya: new Set([0, 200, 300, 600, 700, 800, 1000]),
+  thodi: new Set([0, 100, 300, 500, 700, 800, 1000]),
+  sankarabharanam: new Set([0, 200, 400, 500, 700, 900, 1100]),
+  bhairavi: new Set([0, 200, 300, 500, 700, 800, 900, 1000]),
+  kalyani: new Set([0, 200, 400, 600, 700, 900, 1100]),
+  mayamalavagowla: new Set([0, 100, 400, 500, 700, 800, 1100]),
+};
+
+function formatOctaveSwara(baseLabel, octaveIdx) {
+  if (octaveIdx > 0) return `${baseLabel}̇`;
+  if (octaveIdx < 0) return `${baseLabel}̣`;
+  return baseLabel;
+}
+
+function centsToSwaraLabel(cents) {
+  if (cents === null || cents === undefined || !Number.isFinite(cents)) return "--";
+  const nearestSemi = Math.round(cents / 100);
+  const offset = Math.round(cents - nearestSemi * 100);
+  const oct = Math.floor(nearestSemi / 12);
+  const pc = ((nearestSemi % 12) + 12) % 12;
+  const swara = formatOctaveSwara(SWARA_12TET[pc].label, oct);
+  const sign = offset >= 0 ? "+" : "";
+  return `${swara} (${sign}${offset}¢)`;
+}
+
+function velocityGlowColor(absVelocityCps, alpha) {
+  // Cool deep sapphire/cyan on steady nyasa -> emerald -> warm gold -> incandescent rose/white on fast kampita/jaru
+  const t = Math.max(0, Math.min(1, absVelocityCps / 2600));
+  let r, g, b;
+  if (t < 0.35) {
+    const u = t / 0.35;
+    r = Math.round(45 + 15 * u);
+    g = Math.round(140 + 80 * u);
+    b = Math.round(248 - 40 * u);
+  } else if (t < 0.72) {
+    const u = (t - 0.35) / 0.37;
+    r = Math.round(60 + 190 * u);
+    g = Math.round(220 - 35 * u);
+    b = Math.round(208 - 140 * u);
+  } else {
+    const u = (t - 0.72) / 0.28;
+    r = Math.round(250 + 5 * u);
+    g = Math.round(185 - 75 * u);
+    b = Math.round(68 + 75 * u);
+  }
+  return `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+}
+
+// Shared vertical geometry keeps Swara-Canvas and KDE Fingerprint pixel-locked
+const SHARED_PAD_TOP = 26;
+const SHARED_PAD_BOTTOM = 28;
+
+class SwaraCanvasView {
+  constructor(canvasEl, hoverHudEl) {
+    this.canvas = canvasEl;
+    this.ctx = canvasEl.getContext("2d");
+    this.hoverHud = hoverHudEl;
+
+    this.padLeft = 58;
+    this.padRight = 14;
+    this.padTop = SHARED_PAD_TOP;
+    this.padBottom = SHARED_PAD_BOTTOM;
+
+    this.data = null;
+    this.duration = 0;
+
+    // Viewport bounds
+    this.tMin = 0;
+    this.tMax = 47;
+    this.yMin = -200;
+    this.yMax = 1500;
+    this.defaultYMin = -200;
+    this.defaultYMax = 1500;
+
+    // Visual options
+    this.railMode = "12tet"; // "12tet" | "22shruti"
+    this.ragaKey = "shanmukhapriya";
+    this.showVocal = true;
+    this.showViolin = true;
+    this.velocityGlow = false;
+
+    // Playback & Loop state
+    this.playheadS = 0;
+    this.loopStart = null;
+    this.loopEnd = null;
+    this.hoverPos = null;
+
+    // Interaction state
+    this._dragMode = null; // "create" | "resize-left" | "resize-right" | "pan"
+    this._dragAnchorT = 0;
+    this._dragStartX = 0;
+    this._dragStartY = 0;
+    this._dragOrigTMin = 0;
+    this._dragOrigTMax = 0;
+    this._dragOrigYMin = 0;
+    this._dragOrigYMax = 0;
+    this._didDragMove = false;
+
+    // Callbacks
+    this.onSeek = null;
+    this.onLoopChange = null;
+    this.onLoopCommit = null;
+    this.onViewportChange = null;
+
+    this._bindEvents();
+    this.resize();
+  }
+
+  resize() {
+    const rect = this.canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    this.cssWidth = Math.max(100, rect.width);
+    this.cssHeight = Math.max(120, rect.height);
+    this.canvas.width = Math.round(this.cssWidth * dpr);
+    this.canvas.height = Math.round(this.cssHeight * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.render();
+  }
+
+  setData(analysisData, preserveViewport = false) {
+    this.data = analysisData;
+    this.duration = analysisData ? analysisData.duration_s : 0;
+    if (analysisData && !preserveViewport) {
+      this.tMin = 0;
+      this.tMax = Math.max(1, this.duration);
+      this.defaultYMin = analysisData.view_defaults.y_min_cents;
+      this.defaultYMax = analysisData.view_defaults.y_max_cents;
+      this.yMin = this.defaultYMin;
+      this.yMax = this.defaultYMax;
+    }
+    if (this.onViewportChange) this.onViewportChange();
+    this.render();
+  }
+
+  resetZoom() {
+    if (!this.data) return;
+    this.tMin = 0;
+    this.tMax = Math.max(1, this.duration);
+    this.yMin = this.defaultYMin;
+    this.yMax = this.defaultYMax;
+    if (this.onViewportChange) this.onViewportChange();
+    this.render();
+  }
+
+  setLoop(startS, endS) {
+    this.loopStart = startS;
+    this.loopEnd = endS;
+    this.render();
+  }
+
+  setPlayhead(timeS) {
+    this.playheadS = timeS;
+    this.render();
+  }
+
+  plotWidth() {
+    return Math.max(10, this.cssWidth - this.padLeft - this.padRight);
+  }
+
+  plotHeight() {
+    return Math.max(10, this.cssHeight - this.padTop - this.padBottom);
+  }
+
+  timeToX(t) {
+    return this.padLeft + ((t - this.tMin) / Math.max(1e-6, this.tMax - this.tMin)) * this.plotWidth();
+  }
+
+  xToTime(x) {
+    const frac = (x - this.padLeft) / this.plotWidth();
+    return this.tMin + frac * (this.tMax - this.tMin);
+  }
+
+  centsToY(c) {
+    const frac = (c - this.yMin) / Math.max(1e-6, this.yMax - this.yMin);
+    return this.padTop + (1 - frac) * this.plotHeight();
+  }
+
+  yToCents(y) {
+    const frac = 1 - (y - this.padTop) / this.plotHeight();
+    return this.yMin + frac * (this.yMax - this.yMin);
+  }
+
+  _buildVisibleRails() {
+    const rails = [];
+    const ragaSet = RAGA_PRESETS[this.ragaKey] || null;
+    const baseSet = this.railMode === "22shruti" ? SHRUTI_22_JI : SWARA_12TET;
+
+    const minOct = Math.floor(this.yMin / 1200) - 1;
+    const maxOct = Math.ceil(this.yMax / 1200) + 1;
+
+    for (let oct = minOct; oct <= maxOct; oct++) {
+      for (const item of baseSet) {
+        const c = oct * 1200 + item.cents;
+        if (c < this.yMin - 5 || c > this.yMax + 5) continue;
+        const swara12 = item.swara12 !== undefined ? item.swara12 : item.cents;
+        const inRaga = ragaSet ? ragaSet.has(swara12) : true;
+        rails.push({
+          cents: c,
+          label: formatOctaveSwara(item.label, oct),
+          anchor: Boolean(item.anchor),
+          inRaga,
+          ragaActive: Boolean(ragaSet),
+        });
+      }
+    }
+    return rails;
+  }
+
+  render() {
+    const ctx = this.ctx;
+    const w = this.cssWidth;
+    const h = this.cssHeight;
+    ctx.clearRect(0, 0, w, h);
+
+    // Obsidian studio backdrop
+    ctx.fillStyle = "#0B0E14";
+    ctx.fillRect(0, 0, w, h);
+
+    // Plot area subtle vignette
+    ctx.fillStyle = "#0D1119";
+    ctx.fillRect(this.padLeft, this.padTop, this.plotWidth(), this.plotHeight());
+
+    this._drawTimeGrid(ctx);
+    this._drawSwaraRails(ctx);
+
+    if (this.data) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(this.padLeft, this.padTop, this.plotWidth(), this.plotHeight());
+      ctx.clip();
+
+      this._drawLoopHighlight(ctx);
+
+      if (this.showViolin) {
+        this._drawVoiceRibbon(ctx, this.data.violin, "violin");
+      }
+      if (this.showVocal) {
+        this._drawVoiceRibbon(ctx, this.data.vocal, "vocal");
+      }
+
+      this._drawPlayhead(ctx);
+      ctx.restore();
+    }
+
+    // Crisp plot border
+    ctx.strokeStyle = "#1E293B";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(this.padLeft + 0.5, this.padTop + 0.5, this.plotWidth() - 1, this.plotHeight() - 1);
+  }
+
+  _drawTimeGrid(ctx) {
+    const span = this.tMax - this.tMin;
+    const rawStep = span / 10;
+    const niceSteps = [0.2, 0.5, 1, 2, 5, 10, 15, 30];
+    let step = niceSteps[niceSteps.length - 1];
+    for (const s of niceSteps) {
+      if (s >= rawStep) {
+        step = s;
+        break;
+      }
+    }
+
+    const first = Math.ceil(this.tMin / step) * step;
+    ctx.font = '10.5px "JetBrains Mono", Consolas, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+
+    for (let t = first; t <= this.tMax + 1e-6; t += step) {
+      const x = Math.round(this.timeToX(t)) + 0.5;
+      ctx.strokeStyle = "rgba(30, 41, 59, 0.52)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x, this.padTop);
+      ctx.lineTo(x, this.padTop + this.plotHeight());
+      ctx.stroke();
+
+      ctx.fillStyle = "#64748B";
+      const label = step < 1 ? `${t.toFixed(1)}s` : `${t.toFixed(0)}s`;
+      ctx.fillText(label, x, this.padTop + this.plotHeight() + 7);
+    }
+  }
+
+  _drawSwaraRails(ctx) {
+    const rails = this._buildVisibleRails();
+    const dense = this.railMode === "22shruti" && (this.yMax - this.yMin) > 1300;
+    ctx.font = '10.5px "JetBrains Mono", Consolas, monospace';
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+
+    for (const r of rails) {
+      const y = Math.round(this.centsToY(r.cents)) + 0.5;
+      if (y < this.padTop || y > this.padTop + this.plotHeight()) continue;
+
+      if (r.ragaActive) {
+        if (r.inRaga) {
+          ctx.strokeStyle = r.anchor
+            ? "rgba(245, 176, 65, 0.42)"
+            : "rgba(56, 189, 248, 0.28)";
+          ctx.lineWidth = r.anchor ? 1.4 : 1.0;
+        } else {
+          ctx.strokeStyle = "rgba(30, 41, 59, 0.24)";
+          ctx.lineWidth = 0.7;
+        }
+      } else {
+        ctx.strokeStyle = r.anchor
+          ? "rgba(148, 163, 184, 0.34)"
+          : "rgba(51, 65, 85, 0.36)";
+        ctx.lineWidth = r.anchor ? 1.25 : 0.8;
+      }
+
+      ctx.beginPath();
+      ctx.moveTo(this.padLeft, y);
+      ctx.lineTo(this.padLeft + this.plotWidth(), y);
+      ctx.stroke();
+
+      // Label left Y-axis (skip crowded secondary 22-shruti labels when zoomed far out)
+      if (!dense || r.anchor || (r.ragaActive && r.inRaga)) {
+        if (r.ragaActive && !r.inRaga) {
+          ctx.fillStyle = "rgba(100, 116, 139, 0.40)";
+        } else if (r.anchor) {
+          ctx.fillStyle = "#F5B041";
+        } else if (r.ragaActive && r.inRaga) {
+          ctx.fillStyle = "#BAE6FD";
+        } else {
+          ctx.fillStyle = "#94A3B8";
+        }
+        ctx.fillText(r.label, this.padLeft - 7, y);
+      }
+    }
+
+    // Subtle Y-axis title at top-left
+    ctx.fillStyle = "#64748B";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.font = '10px "Inter", sans-serif';
+    ctx.fillText("SWARA / CENTS", 8, 7);
+  }
+
+  _drawLoopHighlight(ctx) {
+    if (this.loopStart === null || this.loopEnd === null || this.loopEnd <= this.loopStart) {
+      return;
+    }
+    const x1 = this.timeToX(this.loopStart);
+    const x2 = this.timeToX(this.loopEnd);
+    const left = Math.min(x1, x2);
+    const width = Math.abs(x2 - x1);
+
+    ctx.fillStyle = "rgba(245, 176, 65, 0.10)";
+    ctx.fillRect(left, this.padTop, width, this.plotHeight());
+
+    // Luminous loop boundary rails
+    ctx.strokeStyle = "rgba(245, 176, 65, 0.78)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(left + 0.5, this.padTop);
+    ctx.lineTo(left + 0.5, this.padTop + this.plotHeight());
+    ctx.moveTo(left + width - 0.5, this.padTop);
+    ctx.lineTo(left + width - 0.5, this.padTop + this.plotHeight());
+    ctx.stroke();
+
+    // Small top grab handles
+    ctx.fillStyle = "#F5B041";
+    ctx.fillRect(left - 2, this.padTop, 5, 12);
+    ctx.fillRect(left + width - 3, this.padTop, 5, 12);
+  }
+
+  _drawVoiceRibbon(ctx, voice, voiceName) {
+    const times = this.data.time_s;
+    const cents = voice.cents_smooth || voice.cents;
+    const voiced = voice.voiced;
+    const vel = voice.velocity_cps;
+    const rms = voice.rms;
+    const conf = voice.confidence;
+
+    const n = times.length;
+    if (n < 2) return;
+
+    const isVocal = voiceName === "vocal";
+    const baseRgb = isVocal ? "245, 176, 65" : "56, 189, 248";
+
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    // Draw contiguous voiced micro-segments with loudness/confidence-modulated stroke width & glow
+    for (let i = 1; i < n; i++) {
+      const t0 = times[i - 1];
+      const t1 = times[i];
+      if (t1 < this.tMin || t0 > this.tMax) continue;
+      if (!voiced[i - 1] || !voiced[i]) continue;
+
+      const c0 = cents[i - 1];
+      const c1 = cents[i];
+      if (c0 === null || c1 === null) continue;
+      // Break ribbon cleanly across octave jumps (> 350 cents in 10 ms)
+      if (Math.abs(c1 - c0) > 350) continue;
+
+      const x0 = this.timeToX(t0);
+      const y0 = this.centsToY(c0);
+      const x1 = this.timeToX(t1);
+      const y1 = this.centsToY(c1);
+
+      const energy = 0.5 * ((rms[i - 1] || 0.4) + (rms[i] || 0.4));
+      const cScore = 0.5 * ((conf[i - 1] || 0.6) + (conf[i] || 0.6));
+      const width = (isVocal ? 1.5 : 1.2) + energy * (isVocal ? 2.8 : 2.2);
+      const alpha = Math.max(0.22, Math.min(0.98, 0.26 + 0.72 * cScore));
+
+      let color;
+      if (this.velocityGlow) {
+        const speed = Math.abs(0.5 * ((vel[i - 1] || 0) + (vel[i] || 0)));
+        color = velocityGlowColor(speed, alpha);
+      } else {
+        color = `rgba(${baseRgb}, ${alpha.toFixed(3)})`;
+      }
+
+      // Subtle under-glow for oscilloscope luminance
+      if (energy > 0.35) {
+        ctx.strokeStyle = this.velocityGlow
+          ? velocityGlowColor(Math.abs(vel[i] || 0), alpha * 0.22)
+          : `rgba(${baseRgb}, ${(alpha * 0.22).toFixed(3)})`;
+        ctx.lineWidth = width + 4.2;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+    }
+  }
+
+  _drawPlayhead(ctx) {
+    const x = this.timeToX(this.playheadS);
+    if (x < this.padLeft || x > this.padLeft + this.plotWidth()) return;
+
+    ctx.strokeStyle = "rgba(248, 250, 252, 0.92)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x + 0.5, this.padTop);
+    ctx.lineTo(x + 0.5, this.padTop + this.plotHeight());
+    ctx.stroke();
+
+    // Top playhead diamond
+    ctx.fillStyle = "#F8FAFC";
+    ctx.beginPath();
+    ctx.moveTo(x + 0.5, this.padTop + 7);
+    ctx.lineTo(x - 4.5, this.padTop);
+    ctx.lineTo(x + 5.5, this.padTop);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  _bindEvents() {
+    this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    this.canvas.addEventListener("mousedown", (e) => {
+      if (!this.data) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      if (x < this.padLeft || x > this.cssWidth - this.padRight) return;
+
+      this._didDragMove = false;
+      this._dragStartX = x;
+      this._dragStartY = y;
+
+      // Middle/right button or Alt+click pans time & cents
+      if (e.button === 1 || e.button === 2 || e.altKey) {
+        this._dragMode = "pan";
+        this._dragOrigTMin = this.tMin;
+        this._dragOrigTMax = this.tMax;
+        this._dragOrigYMin = this.yMin;
+        this._dragOrigYMax = this.yMax;
+        return;
+      }
+
+      // Check if grabbing existing loop handles (within 8 px)
+      if (this.loopStart !== null && this.loopEnd !== null) {
+        const lx1 = this.timeToX(this.loopStart);
+        const lx2 = this.timeToX(this.loopEnd);
+        if (Math.abs(x - lx1) <= 8) {
+          this._dragMode = "resize-left";
+          return;
+        }
+        if (Math.abs(x - lx2) <= 8) {
+          this._dragMode = "resize-right";
+          return;
+        }
+      }
+
+      this._dragMode = "create";
+      this._dragAnchorT = Math.max(0, Math.min(this.duration, this.xToTime(x)));
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!this.data) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+
+      if (!this._dragMode) {
+        this._updateHoverHud(x, y);
+        return;
+      }
+
+      const dx = x - this._dragStartX;
+      const dy = y - this._dragStartY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+        this._didDragMove = true;
+      }
+
+      if (this._dragMode === "pan") {
+        const dt = -(dx / this.plotWidth()) * (this._dragOrigTMax - this._dragOrigTMin);
+        const dc = (dy / this.plotHeight()) * (this._dragOrigYMax - this._dragOrigYMin);
+        const spanT = this._dragOrigTMax - this._dragOrigTMin;
+        let nextTMin = Math.max(0, Math.min(this.duration - spanT, this._dragOrigTMin + dt));
+        this.tMin = nextTMin;
+        this.tMax = Math.min(this.duration, nextTMin + spanT);
+
+        const spanY = this._dragOrigYMax - this._dragOrigYMin;
+        let nextYMin = Math.max(-600, Math.min(2400 - spanY, this._dragOrigYMin + dc));
+        this.yMin = nextYMin;
+        this.yMax = nextYMin + spanY;
+        if (this.onViewportChange) this.onViewportChange();
+        this.render();
+        return;
+      }
+
+      if (!this._didDragMove) return;
+
+      const curT = Math.max(0, Math.min(this.duration, this.xToTime(x)));
+      if (this._dragMode === "create") {
+        this.loopStart = Math.min(this._dragAnchorT, curT);
+        this.loopEnd = Math.max(this._dragAnchorT, curT);
+      } else if (this._dragMode === "resize-left") {
+        this.loopStart = Math.min(curT, this.loopEnd - 0.15);
+      } else if (this._dragMode === "resize-right") {
+        this.loopEnd = Math.max(curT, this.loopStart + 0.15);
+      }
+      if (this.onLoopChange) this.onLoopChange(this.loopStart, this.loopEnd);
+      this.render();
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!this._dragMode) return;
+      const mode = this._dragMode;
+      this._dragMode = null;
+
+      if (mode === "create" && !this._didDragMove) {
+        // Simple click -> seek playhead
+        if (this.onSeek) this.onSeek(this._dragAnchorT);
+      } else if (mode === "create" || mode === "resize-left" || mode === "resize-right") {
+        if (this.loopStart !== null && this.loopEnd !== null && this.loopEnd - this.loopStart >= 0.15) {
+          if (this.onLoopCommit) this.onLoopCommit(this.loopStart, this.loopEnd);
+        }
+      }
+    });
+
+    this.canvas.addEventListener("mouseleave", () => {
+      if (this.hoverHud) this.hoverHud.classList.add("hidden");
+    });
+
+    this.canvas.addEventListener(
+      "wheel",
+      (e) => {
+        if (!this.data) return;
+        e.preventDefault();
+        const rect = this.canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        const zoomFactor = e.deltaY > 0 ? 1.18 : 1 / 1.18;
+
+        if (e.shiftKey) {
+          // Vertical cent zoom centered around cursor
+          const centerC = this.yToCents(y);
+          const span = Math.max(300, Math.min(3000, (this.yMax - this.yMin) * zoomFactor));
+          const frac = (centerC - this.yMin) / Math.max(1e-6, this.yMax - this.yMin);
+          let nextMin = centerC - frac * span;
+          let nextMax = nextMin + span;
+          if (nextMin < -600) {
+            nextMin = -600;
+            nextMax = nextMin + span;
+          }
+          if (nextMax > 2400) {
+            nextMax = 2400;
+            nextMin = Math.max(-600, nextMax - span);
+          }
+          this.yMin = nextMin;
+          this.yMax = nextMax;
+        } else {
+          // Horizontal time zoom centered around cursor
+          const centerT = this.xToTime(x);
+          const span = Math.max(1.5, Math.min(this.duration, (this.tMax - this.tMin) * zoomFactor));
+          const frac = (centerT - this.tMin) / Math.max(1e-6, this.tMax - this.tMin);
+          let nextMin = centerT - frac * span;
+          let nextMax = nextMin + span;
+          if (nextMin < 0) {
+            nextMin = 0;
+            nextMax = Math.min(this.duration, span);
+          }
+          if (nextMax > this.duration) {
+            nextMax = this.duration;
+            nextMin = Math.max(0, this.duration - span);
+          }
+          this.tMin = nextMin;
+          this.tMax = nextMax;
+        }
+
+        if (this.onViewportChange) this.onViewportChange();
+        this.render();
+      },
+      { passive: false }
+    );
+  }
+
+  _updateHoverHud(x, y) {
+    if (!this.hoverHud || !this.data) return;
+    if (
+      x < this.padLeft ||
+      x > this.padLeft + this.plotWidth() ||
+      y < this.padTop ||
+      y > this.padTop + this.plotHeight()
+    ) {
+      this.hoverHud.classList.add("hidden");
+      return;
+    }
+
+    const t = this.xToTime(x);
+    const cCursor = this.yToCents(y);
+    const idx = Math.max(
+      0,
+      Math.min(this.data.time_s.length - 1, Math.round(t / Math.max(1e-6, this.data.dt_s)))
+    );
+
+    const vc = this.data.vocal.voiced[idx] ? this.data.vocal.cents[idx] : null;
+    const ac = this.data.violin.voiced[idx] ? this.data.violin.cents[idx] : null;
+
+    this.hoverHud.innerHTML =
+      `<div><span style="color:#94A3B8">t=</span>${t.toFixed(2)}s · ${centsToSwaraLabel(cCursor)}</div>` +
+      `<div style="color:#F5B041">Vocal:  ${vc !== null ? `${vc.toFixed(1)}¢ (${centsToSwaraLabel(vc)})` : "unvoiced"}</div>` +
+      `<div style="color:#38BDF8">Violin: ${ac !== null ? `${ac.toFixed(1)}¢ (${centsToSwaraLabel(ac)})` : "unvoiced"}</div>`;
+
+    this.hoverHud.classList.remove("hidden");
+    const hudW = this.hoverHud.offsetWidth || 210;
+    const left = x + 14 + hudW > this.cssWidth ? x - hudW - 14 : x + 14;
+    const top = Math.max(8, Math.min(this.cssHeight - 72, y - 14));
+    this.hoverHud.style.left = `${left}px`;
+    this.hoverHud.style.top = `${top}px`;
+  }
+}
+
+class KdeFingerprintView {
+  constructor(canvasEl, swaraView) {
+    this.canvas = canvasEl;
+    this.ctx = canvasEl.getContext("2d");
+    this.swaraView = swaraView;
+
+    this.padLeft = 8;
+    this.padRight = 12;
+    this.padTop = SHARED_PAD_TOP;
+    this.padBottom = SHARED_PAD_BOTTOM;
+
+    this.kde = null;
+    this.resize();
+  }
+
+  resize() {
+    const rect = this.canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    this.cssWidth = Math.max(120, rect.width);
+    this.cssHeight = Math.max(120, rect.height);
+    this.canvas.width = Math.round(this.cssWidth * dpr);
+    this.canvas.height = Math.round(this.cssHeight * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.render();
+  }
+
+  setKde(kdePayload) {
+    this.kde = kdePayload;
+    this.render();
+  }
+
+  render() {
+    const ctx = this.ctx;
+    const w = this.cssWidth;
+    const h = this.cssHeight;
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.fillStyle = "#0C1018";
+    ctx.fillRect(0, 0, w, h);
+
+    const plotW = Math.max(10, w - this.padLeft - this.padRight);
+    const plotH = Math.max(10, h - this.padTop - this.padBottom);
+
+    // Draw horizontally locked swara rails matching SwaraCanvasView pixel-for-pixel
+    const rails = this.swaraView._buildVisibleRails();
+    for (const r of rails) {
+      const y = Math.round(this.swaraView.centsToY(r.cents)) + 0.5;
+      if (y < this.padTop || y > this.padTop + plotH) continue;
+      if (r.ragaActive) {
+        ctx.strokeStyle = r.inRaga
+          ? (r.anchor ? "rgba(245, 176, 65, 0.36)" : "rgba(56, 189, 248, 0.24)")
+          : "rgba(30, 41, 59, 0.22)";
+      } else {
+        ctx.strokeStyle = r.anchor ? "rgba(148, 163, 184, 0.30)" : "rgba(51, 65, 85, 0.28)";
+      }
+      ctx.lineWidth = r.anchor ? 1.2 : 0.8;
+      ctx.beginPath();
+      ctx.moveTo(this.padLeft, y);
+      ctx.lineTo(this.padLeft + plotW, y);
+      ctx.stroke();
+    }
+
+    if (this.kde && this.kde.grid_cents && this.kde.grid_cents.length > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(this.padLeft, this.padTop, plotW, plotH);
+      ctx.clip();
+
+      if (this.swaraView.showViolin) {
+        this._drawDensityCurve(
+          ctx,
+          this.kde.grid_cents,
+          this.kde.violin_density,
+          plotW,
+          "rgba(56, 189, 248, 0.92)",
+          "rgba(56, 189, 248, 0.20)"
+        );
+      }
+      if (this.swaraView.showVocal) {
+        this._drawDensityCurve(
+          ctx,
+          this.kde.grid_cents,
+          this.kde.vocal_density,
+          plotW,
+          "rgba(245, 176, 65, 0.95)",
+          "rgba(245, 176, 65, 0.22)"
+        );
+      }
+      ctx.restore();
+    }
+
+    // Left baseline axis
+    ctx.strokeStyle = "#1E293B";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(this.padLeft + 0.5, this.padTop);
+    ctx.lineTo(this.padLeft + 0.5, this.padTop + plotH);
+    ctx.stroke();
+
+    // Footer axis label
+    ctx.fillStyle = "#64748B";
+    ctx.font = '10px "JetBrains Mono", Consolas, monospace';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("0.0", this.padLeft, this.padTop + plotH + 7);
+    ctx.textAlign = "right";
+    ctx.fillText("Density 1.0", this.padLeft + plotW, this.padTop + plotH + 7);
+  }
+
+  _drawDensityCurve(ctx, gridCents, density, plotW, strokeStyle, fillStyle) {
+    const baseX = this.padLeft;
+    const pts = [];
+    for (let i = 0; i < gridCents.length; i++) {
+      const c = gridCents[i];
+      if (c < this.swaraView.yMin - 20 || c > this.swaraView.yMax + 20) continue;
+      const y = this.swaraView.centsToY(c);
+      const x = baseX + Math.max(0, Math.min(1, density[i] || 0)) * (plotW - 4);
+      pts.push([x, y]);
+    }
+    if (pts.length < 2) return;
+
+    ctx.beginPath();
+    ctx.moveTo(baseX, pts[0][1]);
+    for (const [x, y] of pts) {
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(baseX, pts[pts.length - 1][1]);
+    ctx.closePath();
+    ctx.fillStyle = fillStyle;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i][0], pts[i][1]);
+    }
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = 1.75;
+    ctx.stroke();
+  }
+}
+
+window.SwaraCanvasView = SwaraCanvasView;
+window.KdeFingerprintView = KdeFingerprintView;
+window.centsToSwaraLabel = centsToSwaraLabel;

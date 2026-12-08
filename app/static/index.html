@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SwaraScope — Dual-Voice Microtonal Pitch &amp; Gamaka Workbench</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="workbench-shell">
+    <!-- Top Studio Header -->
+    <header class="top-header">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="26" height="26">
+            <rect x="1" y="1" width="30" height="30" rx="7" fill="#0F1522" stroke="#24314A" stroke-width="1.5"/>
+            <path d="M5 19 C9 9, 13 9, 16 17 C19 25, 23 23, 27 12" fill="none" stroke="#F5B041" stroke-width="2.3" stroke-linecap="round"/>
+            <path d="M5 22 C10 13, 14 12, 18 19 C21 25, 25 22, 27 15" fill="none" stroke="#38BDF8" stroke-width="1.9" stroke-linecap="round" opacity="0.9"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">SwaraScope</span>
+          <span class="brand-badge">v0.1</span>
+        </div>
+      </div>
+
+      <div class="clip-drawer">
+        <label class="field-label" for="clipSelect">Clip</label>
+        <select id="clipSelect" class="studio-select clip-select" aria-label="Cached clip selector">
+          <option value="">Loading cached clips…</option>
+        </select>
+      </div>
+
+      <!-- Live Shruti Calibration Control -->
+      <div class="shruti-calibrator" title="Live shruti calibration re-centers cents without re-running GPU separation">
+        <span class="field-label">Shruti</span>
+        <button id="shrutiMinus10" class="nudge-btn" type="button" title="Nudge -10 cents">-10¢</button>
+        <button id="shrutiMinus1" class="nudge-btn" type="button" title="Nudge -1 cent">-1¢</button>
+        <div class="hz-input-wrap">
+          <input id="shrutiHzInput" type="number" step="0.05" min="60" max="450" value="138.77" aria-label="Tonic frequency in Hz" />
+          <span class="hz-unit">Hz</span>
+        </div>
+        <button id="shrutiPlus1" class="nudge-btn" type="button" title="Nudge +1 cent">+1¢</button>
+        <button id="shrutiPlus10" class="nudge-btn" type="button" title="Nudge +10 cents">+10¢</button>
+        <button id="shrutiResetBtn" class="nudge-btn reset-btn" type="button" title="Reset to detected shruti">↺</button>
+        <span id="shrutiKattaiBadge" class="kattai-pill">1.5 kattai (C#)</span>
+      </div>
+
+      <div class="header-actions">
+        <button id="openAnalyzeModalBtn" class="primary-btn" type="button">
+          <span>+ Analyze YouTube Clip</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Visualization Control Strip -->
+    <section class="control-strip" aria-label="Canvas visualization controls">
+      <div class="control-group">
+        <span class="field-label">Rails</span>
+        <div class="segmented" role="group" aria-label="Pitch reference rails">
+          <button id="railMode12" class="seg-btn active" type="button" data-rail-mode="12tet">12-TET Swaras</button>
+          <button id="railMode22" class="seg-btn" type="button" data-rail-mode="22shruti">22-Shruti (JI)</button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <label class="field-label" for="ragaSelect">Raga Highlight</label>
+        <select id="ragaSelect" class="studio-select raga-select">
+          <option value="none">None (Chromatic)</option>
+          <option value="shanmukhapriya" selected>Shanmukhapriya (S R2 G2 M2 P D1 N2)</option>
+          <option value="thodi">Thodi (S R1 G2 M1 P D1 N2)</option>
+          <option value="sankarabharanam">Sankarabharanam (S R2 G3 M1 P D2 N3)</option>
+          <option value="bhairavi">Bhairavi (S R2 G2 M1 P D1/D2 N2)</option>
+          <option value="kalyani">Kalyani (S R2 G3 M2 P D2 N3)</option>
+          <option value="mayamalavagowla">Mayamalavagowla (S R1 G3 M1 P D1 N3)</option>
+        </select>
+      </div>
+
+      <div class="control-group">
+        <button id="toggleVocalBtn" class="voice-pill vocal active" type="button">
+          <span class="dot"></span>Vocal <span id="vocalCovLabel" class="cov-val">--%</span>
+        </button>
+        <button id="toggleViolinBtn" class="voice-pill violin active" type="button">
+          <span class="dot"></span>Violin <span id="violinCovLabel" class="cov-val">--%</span>
+        </button>
+        <button id="velocityGlowBtn" class="toggle-btn" type="button" title="Color pitch ribbons by |dc/dt| speed: cool steady nyasa vs hot rapid kampita/jaru">
+          ⚡ Velocity Glow
+        </button>
+      </div>
+
+      <div class="control-group right-aligned">
+        <button id="resetZoomBtn" class="ghost-btn" type="button" title="Reset horizontal & vertical zoom">Reset View</button>
+        <span class="hint-text">Click: Seek · Drag: Loop · Wheel: Zoom Time · Shift+Wheel: Zoom Cents</span>
+      </div>
+    </section>
+
+    <!-- Primary Side-by-Side Locked Y-Axis Workspace (80% Canvas / 20% KDE) -->
+    <main class="primary-workspace">
+      <div class="canvas-pane" id="swaraPane">
+        <canvas id="swaraCanvas"></canvas>
+        <div id="hoverHud" class="hover-hud hidden"></div>
+        <div id="statusOverlay" class="status-overlay hidden">Loading analysis…</div>
+      </div>
+
+      <div class="kde-pane" id="kdePane">
+        <div class="kde-header">
+          <span class="kde-title">Intonation Fingerprint</span>
+          <span id="kdeModeBadge" class="kde-badge">Full Clip KDE</span>
+        </div>
+        <canvas id="kdeCanvas"></canvas>
+      </div>
+    </main>
+
+    <!-- Synchronized Stem Mixer & Transport Bar -->
+    <section class="transport-bar" aria-label="Audio transport and stem mixer">
+      <div class="transport-controls">
+        <button id="playPauseBtn" class="play-btn" type="button" title="Play / Pause (Space)">
+          <span id="playPauseIcon">▶</span>
+        </button>
+        <button id="clearLoopBtn" class="ghost-btn" type="button" title="Clear active loop region (Esc)">
+          Clear Loop
+        </button>
+        <div class="time-readout">
+          <span id="currentTimeLabel" class="mono-strong">00:00.00</span>
+          <span class="mono-muted">/</span>
+          <span id="durationLabel" class="mono-muted">00:00.00</span>
+        </div>
+        <span id="loopRangeBadge" class="loop-badge hidden">Loop: --</span>
+      </div>
+
+      <div class="speed-group">
+        <span class="field-label">Speed</span>
+        <div class="segmented" role="group" aria-label="Pitch-preserved playback speed">
+          <button class="seg-btn speed-btn" type="button" data-speed="0.5">0.5×</button>
+          <button class="seg-btn speed-btn" type="button" data-speed="0.75">0.75×</button>
+          <button class="seg-btn speed-btn active" type="button" data-speed="1.0">1.0×</button>
+        </div>
+      </div>
+
+      <div class="mix-presets">
+        <span class="field-label">Mix</span>
+        <div class="segmented" role="group" aria-label="Stem mix presets">
+          <button class="seg-btn mix-btn active" type="button" data-mix="original">Original</button>
+          <button class="seg-btn mix-btn" type="button" data-mix="vocal">Vocal Solo</button>
+          <button class="seg-btn mix-btn" type="button" data-mix="violin">Violin Solo</button>
+          <button class="seg-btn mix-btn" type="button" data-mix="duet">Vocal + Violin</button>
+        </div>
+      </div>
+
+      <div class="stem-sliders">
+        <label class="slider-wrap vocal-slider">
+          <span>Voc</span>
+          <input id="volVocal" type="range" min="0" max="1" step="0.01" value="0" />
+        </label>
+        <label class="slider-wrap violin-slider">
+          <span>Vln</span>
+          <input id="volViolin" type="range" min="0" max="1" step="0.01" value="0" />
+        </label>
+        <label class="slider-wrap orig-slider">
+          <span>Mix</span>
+          <input id="volOriginal" type="range" min="0" max="1" step="0.01" value="1" />
+        </label>
+      </div>
+    </section>
+
+    <!-- Bottom Dock — Gamaka Microscope & Shadowing Diagnostics -->
+    <section class="microscope-dock" aria-label="Gamaka Microscope and Shadowing Diagnostics">
+      <div class="phase-panel">
+        <div class="panel-header">
+          <div>
+            <span class="panel-title">Gamaka Microscope · Pitch-Velocity Phase Portrait</span>
+            <span id="phraseWindowLabel" class="panel-subtitle">Phrase: --</span>
+          </div>
+          <div class="phase-legend">
+            <span class="legend-item vocal"><i class="swatch"></i>Vocal</span>
+            <span class="legend-item violin"><i class="swatch"></i>Violin</span>
+          </div>
+        </div>
+        <div class="phase-canvas-wrap">
+          <canvas id="phaseCanvas"></canvas>
+        </div>
+      </div>
+
+      <div class="metrics-grid">
+        <!-- Card 1: Kampita Rate -->
+        <article class="metric-card">
+          <div class="metric-label">Kampita Oscillation Rate</div>
+          <div class="metric-pair">
+            <div class="metric-voice vocal">
+              <span class="mv-tag">Vocal</span>
+              <span id="mVocalRate" class="mv-val">-- Hz</span>
+            </div>
+            <div class="metric-voice violin">
+              <span class="mv-tag">Violin</span>
+              <span id="mViolinRate" class="mv-val">-- Hz</span>
+            </div>
+          </div>
+          <div id="mRateSub" class="metric-sub">Dominant oscillation frequency (2–10 Hz)</div>
+        </article>
+
+        <!-- Card 2: Excursion -->
+        <article class="metric-card">
+          <div class="metric-label">Peak-to-Peak Excursion</div>
+          <div class="metric-pair">
+            <div class="metric-voice vocal">
+              <span class="mv-tag">Vocal</span>
+              <span id="mVocalP2P" class="mv-val">-- ¢</span>
+            </div>
+            <div class="metric-voice violin">
+              <span class="mv-tag">Violin</span>
+              <span id="mViolinP2P" class="mv-val">-- ¢</span>
+            </div>
+          </div>
+          <div id="mExcursionSub" class="metric-sub">Aperture-compensated kampita swing</div>
+        </article>
+
+        <!-- Card 3: Anchor / Crest / Trough -->
+        <article class="metric-card">
+          <div class="metric-label">Anchor · Crest / Trough</div>
+          <div class="metric-stack">
+            <div class="anchor-row vocal">
+              <span class="mv-tag">Vocal</span>
+              <span id="mVocalAnchor" class="mono-val">--</span>
+            </div>
+            <div class="anchor-row violin">
+              <span class="mv-tag">Violin</span>
+              <span id="mViolinAnchor" class="mono-val">--</span>
+            </div>
+          </div>
+          <div class="metric-sub">KDE mode anchor &amp; 5th–95th percentile span</div>
+        </article>
+
+        <!-- Card 4: DTW Shadowing Lag -->
+        <article class="metric-card highlight-card">
+          <div class="metric-label">Phrase DTW Shadowing Lag</div>
+          <div class="lag-hero">
+            <span id="mShadowLag" class="lag-val">-- ms</span>
+            <span id="mShadowOctave" class="octave-badge">0¢ oct</span>
+          </div>
+          <div id="mShadowSub" class="metric-sub">Violin trailing Vocal · DTW dist -- ¢</div>
+        </article>
+      </div>
+    </section>
+  </div>
+
+  <!-- + Analyze YouTube Clip Modal -->
+  <div id="analyzeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="analyzeModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="analyzeModalTitle">Analyze YouTube Concert Clip</h2>
+          <p class="modal-subtitle">Clip-first local RTX 3060 pipeline (&lt; 5.5 GiB VRAM · never downloads full video)</p>
+        </div>
+        <button id="closeAnalyzeModalBtn" class="icon-close-btn" type="button" aria-label="Close modal">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="form-row">
+          <label for="ytUrlInput">YouTube URL</label>
+          <input
+            id="ytUrlInput"
+            type="url"
+            class="studio-input"
+            placeholder="https://www.youtube.com/watch?v=-MJ06Vu688k"
+            value="https://www.youtube.com/watch?v=-MJ06Vu688k"
+          />
+        </div>
+
+        <div class="yt-preview-box">
+          <iframe
+            id="ytPreviewFrame"
+            title="YouTube Concert Preview"
+            src="https://www.youtube.com/embed/-MJ06Vu688k"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowfullscreen
+          ></iframe>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label for="ytStartInput">Start (HH:MM:SS)</label>
+            <input id="ytStartInput" type="text" class="studio-input mono-input" value="00:00:28" />
+          </div>
+          <div class="form-row">
+            <label for="ytEndInput">End (HH:MM:SS)</label>
+            <input id="ytEndInput" type="text" class="studio-input mono-input" value="00:01:15" />
+          </div>
+          <div class="form-row">
+            <label for="ytTonicInput">Optional Shruti (Hz)</label>
+            <input id="ytTonicInput" type="number" step="0.01" class="studio-input mono-input" placeholder="Auto-lock" />
+          </div>
+        </div>
+
+        <div id="jobProgressBox" class="job-progress-box hidden">
+          <div class="job-progress-top">
+            <span id="jobStageText" class="mono-strong">Queued…</span>
+            <span id="jobElapsedText" class="mono-muted">0.0s</span>
+          </div>
+          <div class="progress-track">
+            <div id="jobProgressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="jobMessageText" class="job-msg">Waiting for RTX 3060 GPU lock…</div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="cancelAnalyzeBtn" class="ghost-btn" type="button">Cancel</button>
+        <button id="startAnalyzeBtn" class="primary-btn" type="button">Run Local RTX 3060 Analysis</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/audio.js"></script>
+  <script src="/static/canvas.js"></script>
+  <script src="/static/microscope.js"></script>
+</body>
+</html>
