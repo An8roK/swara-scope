@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
+from scipy.signal import find_peaks
 
 KDE_STEP_CENTS = 2.0
 KDE_GRID_CENTS = np.arange(0.0, 1200.0, KDE_STEP_CENTS, dtype=np.float64)
@@ -254,22 +255,45 @@ def _compute_periodic_folded_kde(
     return sampled
 
 
+def _find_circular_kde_peaks(kde_all: np.ndarray) -> np.ndarray:
+    """Return all true circular local-maximum bin indices of ``kde_all`` via 3x tiling."""
+    g = int(kde_all.size)
+    if g < 3 or float(np.max(kde_all)) <= 0.0:
+        return np.empty(0, dtype=np.int64)
+    kde_3 = np.concatenate([kde_all, kde_all, kde_all])
+    raw_peaks, _ = find_peaks(kde_3)
+    central = raw_peaks[(raw_peaks >= g) & (raw_peaks < 2 * g)] - g
+    return np.unique(central.astype(np.int64))
+
+
 def _voronoi_band_peak_offset(
     kde_all: np.ndarray,
-    band_idxs: np.ndarray,
+    circular_peaks: np.ndarray,
+    band_mask: np.ndarray,
     rail_cents: float,
+    swara_signed_diffs: np.ndarray,
 ) -> float | None:
-    """Circular cent offset from ``rail_cents`` to the KDE peak within its Voronoi band."""
-    if band_idxs.size == 0:
-        return None
-    band_vals = kde_all[band_idxs]
-    rel_best = int(np.argmax(band_vals))
-    best_idx = int(band_idxs[rel_best])
-    peak_val = float(kde_all[best_idx])
-    if peak_val <= 0.0 or not math.isfinite(peak_val):
+    """Circular cent offset from ``rail_cents`` to the true KDE peak in its Voronoi band.
+
+    Prevents neighbor-tail spillover across Voronoi edges by selecting only among
+    verified circular local maxima inside ``band_mask``. When no interior local
+    maximum exists (e.g., sparse swara buried in a dominant neighbor's monotonic
+    skirt), falls back honestly to the empirical median offset of frames assigned
+    to that swara.
+    """
+    if swara_signed_diffs.size == 0:
         return None
 
-    # Circular parabolic sub-bin refinement when strictly at a local maximum
+    in_band_peaks = circular_peaks[band_mask[circular_peaks]] if circular_peaks.size > 0 else np.empty(0, dtype=np.int64)
+    if in_band_peaks.size == 0:
+        return float(np.median(swara_signed_diffs))
+
+    best_idx = int(in_band_peaks[int(np.argmax(kde_all[in_band_peaks]))])
+    peak_val = float(kde_all[best_idx])
+    if peak_val <= 0.0 or not math.isfinite(peak_val):
+        return float(np.median(swara_signed_diffs))
+
+    # Sub-bin circular parabolic refinement around the verified interior local maximum
     n_grid = kde_all.size
     y0 = float(kde_all[(best_idx - 1) % n_grid])
     y1 = peak_val
@@ -528,7 +552,8 @@ def compute_raga_profile(
         frame_swara[voiced_idxs] = assigned_k
         frame_signed_diff[voiced_idxs[within_cap]] = nearest_signed[within_cap]
 
-    # Precompute circular Voronoi bands on the 2-cent KDE grid for mode offset lookup
+    # Precompute circular Voronoi bands & true circular local maxima on the 2-cent KDE grid
+    circular_peaks = _find_circular_kde_peaks(kde_all)
     if k > 0:
         grid_diffs = _circular_diff(KDE_GRID_CENTS[:, None], rail_vals[None, :])
         grid_nearest = np.argmin(np.abs(grid_diffs), axis=1)
@@ -548,8 +573,14 @@ def compute_raga_profile(
             dir_shift = None
             iqr = None
         else:
-            band_idxs = np.flatnonzero((grid_nearest == idx) & (grid_abs_dist <= max_rail_dist_cents))
-            mode_offset = _voronoi_band_peak_offset(kde_all, band_idxs, rail_c)
+            band_mask = (grid_nearest == idx) & (grid_abs_dist <= max_rail_dist_cents)
+            mode_offset = _voronoi_band_peak_offset(
+                kde_all,
+                circular_peaks,
+                band_mask,
+                rail_c,
+                frame_signed_diff[k_mask],
+            )
 
             asc_diffs = frame_signed_diff[k_mask & ascent_mask]
             desc_diffs = frame_signed_diff[k_mask & descent_mask]

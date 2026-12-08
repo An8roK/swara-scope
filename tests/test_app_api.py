@@ -105,7 +105,7 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.3.0" in res.text
+    assert "v0.3.1" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
     assert "interplayCanvas" in res.text

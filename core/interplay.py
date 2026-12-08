@@ -32,6 +32,7 @@ INTERPLAY_ROLES: tuple[str, ...] = (
     "shadowing",
     "independent_or_drone",
 )
+ALIGNED_MAE_ROLES: frozenset[str] = frozenset({"shadowing", "unison"})
 
 
 def _safe_float(val: float | None, decimals: int | None = None) -> float | None:
@@ -313,9 +314,12 @@ def _merge_role_spans(windows: list[InterplayWindow]) -> tuple[RoleSpan, ...]:
             else 0.5 * (windows[i_end].t_center + windows[i_end + 1].t_center)
         )
         lags = [w.lag_ms for w in windows[i_start : i_end + 1] if w.lag_ms is not None]
-        maes = [w.aligned_mae_cents for w in windows[i_start : i_end + 1] if w.aligned_mae_cents is not None]
         mean_lag = float(np.mean(lags)) if lags else None
-        mean_mae = float(np.mean(maes)) if maes else None
+        if role in ALIGNED_MAE_ROLES:
+            maes = [w.aligned_mae_cents for w in windows[i_start : i_end + 1] if w.aligned_mae_cents is not None]
+            mean_mae = float(np.mean(maes)) if maes else None
+        else:
+            mean_mae = None
         spans.append(
             RoleSpan(
                 t_start=round(float(t_start), 3),
@@ -364,7 +368,7 @@ def compute_interplay(
     max_lag_ms: float = 800.0,
     min_overlap_ratio: float = 0.40,
     dtw_corr_threshold: float = 0.40,
-    dtw_band_ms: float = 150.0,
+    dtw_band_ms: float = 250.0,
 ) -> InterplayResult:
     """Compute dual-voice shadowing lag, DTW fidelity, and role segmentation.
 
@@ -554,7 +558,12 @@ def compute_interplay(
     role_spans = _merge_role_spans(final_windows)
 
     shadow_lags = [w.lag_ms for w in final_windows if w.role == "shadowing" and w.lag_ms is not None]
-    valid_maes = [w.aligned_mae_cents for w in final_windows if w.aligned_mae_cents is not None]
+    # Aggregate aligned MAE strictly over coherent shadowing/unison windows (post-flicker-filter)
+    valid_maes = [
+        w.aligned_mae_cents
+        for w in final_windows
+        if w.role in ALIGNED_MAE_ROLES and w.aligned_mae_cents is not None
+    ]
     median_shadow_lag = round(float(np.median(shadow_lags)), 1) if shadow_lags else None
     median_mae = round(float(np.median(valid_maes)), 2) if valid_maes else None
 

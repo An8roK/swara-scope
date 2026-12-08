@@ -220,3 +220,47 @@ def test_all_unvoiced_input_returns_safe_zeros() -> None:
     payload = res.to_dict()
     _assert_all_finite_json(payload)
     assert all(math.isfinite(x) for x in payload["kde_all"])
+
+
+def test_mode_offset_ignores_neighbor_voronoi_tail_spillover() -> None:
+    """Dominant P cluster (700c, 1000 frames) must not pin M2 (605c, 80 frames) to +50.0c."""
+    rails = get_raga_rail_map("shanmukhapriya")
+    rng = np.random.default_rng(123)
+    # Broad P cluster (centered at 700c, spilling its KDE tail past the 650c Voronoi boundary)
+    p_cluster = np.clip(rng.normal(700.0, 20.0, size=1000), 652.0, 748.0)
+    m2_cluster = rng.normal(605.0, 4.0, size=80)
+    cents = np.concatenate([p_cluster, m2_cluster])
+
+    res = compute_raga_profile(cents, rails, raga="shanmukhapriya", voice="vocal", hop_ms=10.0)
+    m2 = next(sp for sp in res.swara_profiles if sp.swara == "M2")
+    assert m2.mode_offset_cents is not None
+    assert abs(m2.mode_offset_cents - 5.0) <= 5.0
+    assert m2.mode_offset_cents < 20.0
+    _assert_all_finite_json(res.to_dict())
+
+
+def test_mode_offset_monotonic_tail_falls_back_to_frame_median() -> None:
+    """Sparse M2 frames (610c, 12 frames) buried in P's monotonic KDE tail fall back to +10.0 +/- 1.0c."""
+    from core.raga_analytics import _find_circular_kde_peaks
+
+    rails = get_raga_rail_map("shanmukhapriya")
+    # Dominant P cluster with a heavy lower shoulder staying inside P's band (> 650c)
+    # so kde_all is strictly monotonically rising across M2's band [525..650] with no interior peak.
+    p_core = np.full(1000, 700.0)
+    p_shoulder = np.linspace(651.0, 685.0, 500)
+    m2_sparse = np.full(12, 610.0)
+    cents = np.concatenate([p_core, p_shoulder, m2_sparse])
+
+    res = compute_raga_profile(cents, rails, raga="shanmukhapriya", voice="vocal", hop_ms=10.0, kde_sigma_cents=18.0)
+    # Confirm there truly is no circular KDE local peak inside M2's band [525..650]
+    peaks = _find_circular_kde_peaks(np.asarray(res.kde_all, dtype=np.float64))
+    grid = np.asarray(res.kde_grid_cents, dtype=np.float64)
+    m2_peaks = [grid[p] for p in peaks if 525.0 <= grid[p] <= 650.0]
+    assert len(m2_peaks) == 0, f"Expected monotonic tail with no interior M2 peak, got {m2_peaks}"
+
+    m2 = next(sp for sp in res.swara_profiles if sp.swara == "M2")
+    assert m2.n_frames == 12
+    assert m2.mode_offset_cents is not None
+    assert m2.mode_offset_cents == pytest.approx(10.0, abs=1.0)
+    _assert_all_finite_json(res.to_dict())
+
