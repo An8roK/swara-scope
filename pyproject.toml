@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swara-scope"
+version = "0.1.0"
+description = "SwaraScope: Headless Dual-Voice Microtonal Pitch & Gamaka Analysis Engine for Carnatic Music"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "audio-separator",
+    "audioread",
+    "librosa",
+    "numba",
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "scipy",
+    "soundfile",
+    "soxr",
+    "torch",
+    "torchaudio",
+    "torchfcpe",
+    "yt-dlp",
+]
+
+[project.urls]
+Repository = "https://github.com/An8roK/swara-scope"
+
+[tool.setuptools.packages.find]
+include = ["core*"]

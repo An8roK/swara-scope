@@ -1,0 +1,26 @@
+# Python & Virtual Environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# SwaraScope Local Caches, Models & Audio Artifacts
+.cache/
+models/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.opus
+*.webm
+*.parquet
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
