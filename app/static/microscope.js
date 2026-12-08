@@ -29,8 +29,9 @@ class PhasePortraitView {
     this.playheadS = null;
     this._cursorWasActive = false;
 
-    // Pinned comparison ghost trace (v0.4.0)
+    // Pinned comparison ghost trace (v0.4.0) & live mic shadow orbit (v0.5.0)
     this.ghost = null;
+    this.liveUserOrbit = [];
 
     this.resize();
   }
@@ -58,6 +59,11 @@ class PhasePortraitView {
 
   clearGhost() {
     this.ghost = null;
+    this.render();
+  }
+
+  setLiveUserOrbit(pts) {
+    this.liveUserOrbit = Array.isArray(pts) ? pts : [];
     this.render();
   }
 
@@ -131,7 +137,8 @@ class PhasePortraitView {
       ? this._transformPoints(this.metrics?.violin?.phase_portrait)
       : [];
     const gPts = this.ghost ? this._transformPoints(this.ghost.pts) : [];
-    const allPts = [...vPts, ...aPts, ...gPts];
+    const uPts = this.liveUserOrbit.length > 0 ? this._transformPoints(this.liveUserOrbit) : [];
+    const allPts = [...vPts, ...aPts, ...gPts, ...uPts];
 
     if (allPts.length < 2) {
       ctx.fillStyle = "#64748B";
@@ -239,6 +246,9 @@ class PhasePortraitView {
     }
     if (vPts.length >= 2) {
       this._drawOrbit(ctx, vPts, toX, toY, "245, 176, 65", baseOpacityScale);
+    }
+    if (uPts.length >= 2) {
+      this._drawOrbit(ctx, uPts, toX, toY, "34, 211, 238", 0.96);
     }
 
     if (liveActive) {
@@ -436,10 +446,17 @@ class SwaraScopeWorkbench {
     this.overlayVisibleRanks = new Set();
     this.currentPhraseMetrics = null;
     this.pinnedGhost = null;
+    this.practiceDrawerOpen = false;
+    this.practiceRecordMode = null; // "shadow" | "callresp" | null
+    this._practiceAutoStopTimer = null;
+    this._practiceTrace = [];
+    this._practiceOrbit = [];
+    this._practiceRefWindow = null;
     this._phraseFetchTimer = null;
     this._jobPollTimer = null;
 
     this.audio = new StemAudioEngine();
+    this.mic = new LiveMicTracker();
     this.swaraView = new SwaraCanvasView(
       document.getElementById("swaraCanvas"),
       document.getElementById("hoverHud")
@@ -489,6 +506,32 @@ class SwaraScopeWorkbench {
       volVocal: document.getElementById("volVocal"),
       volViolin: document.getElementById("volViolin"),
       volOriginal: document.getElementById("volOriginal"),
+      volDrone: document.getElementById("volDrone"),
+      loopToggleBtn: document.getElementById("loopToggleBtn"),
+      setLoopABtn: document.getElementById("setLoopABtn"),
+      setLoopBBtn: document.getElementById("setLoopBBtn"),
+      loopSelectionBtn: document.getElementById("loopSelectionBtn"),
+      callRespGapSelect: document.getElementById("callRespGapSelect"),
+      practiceDrawerToggleBtn: document.getElementById("practiceDrawerToggleBtn"),
+      practiceDrawerChevron: document.getElementById("practiceDrawerChevron"),
+      practiceDrawerCloseBtn: document.getElementById("practiceDrawerCloseBtn"),
+      practiceLabDrawer: document.getElementById("practiceLabDrawer"),
+      practiceLoopLabel: document.getElementById("practiceLoopLabel"),
+      practiceMicStatus: document.getElementById("practiceMicStatus"),
+      liveMicReadout: document.getElementById("liveMicReadout"),
+      userShrutiSelect: document.getElementById("userShrutiSelect"),
+      practiceRefVoiceSelect: document.getElementById("practiceRefVoiceSelect"),
+      recordShadowBtn: document.getElementById("recordShadowBtn"),
+      callRespRecordBtn: document.getElementById("callRespRecordBtn"),
+      stopRecordBtn: document.getElementById("stopRecordBtn"),
+      clearAttemptBtn: document.getElementById("clearAttemptBtn"),
+      practiceWorstBadge: document.getElementById("practiceWorstBadge"),
+      scDtwMae: document.getElementById("scDtwMae"),
+      scBias: document.getElementById("scBias"),
+      scSpan: document.getElementById("scSpan"),
+      scTiming: document.getElementById("scTiming"),
+      scOctave: document.getElementById("scOctave"),
+      practiceOverlaySvgWrap: document.getElementById("practiceOverlaySvgWrap"),
       phraseWindowLabel: document.getElementById("phraseWindowLabel"),
       mVocalRate: document.getElementById("mVocalRate"),
       mViolinRate: document.getElementById("mViolinRate"),
@@ -580,6 +623,13 @@ class SwaraScopeWorkbench {
       this.el.playPauseBtn.classList.toggle("playing", playing);
       this.el.playPauseIcon.textContent = playing ? "⏸" : "▶";
     };
+    this.audio.onGapStateChange = (inGap, gapSec) => {
+      if (this.el.practiceMicStatus) {
+        this.el.practiceMicStatus.textContent = inGap
+          ? `Sing back now… (${gapSec.toFixed(1)}s Call & Response gap)`
+          : "Ready · Synced Stem Mixer & Live Mic Shadow (YIN 20 ms)";
+      }
+    };
 
     this.swaraView.onViewportChange = () => {
       this.kdeView.render();
@@ -660,11 +710,12 @@ class SwaraScopeWorkbench {
       });
     });
 
-    // Collapsible Raga Intelligence Drawer & Sangati Stack Drawer toggles (mutually exclusive)
+    // Collapsible drawers (Raga Intelligence, Sangati Stack, Active Practice Lab — mutually exclusive)
     const setDrawerOpen = (open) => {
       this.ragaDrawerOpen = Boolean(open);
-      if (this.ragaDrawerOpen && this.sangatiDrawerOpen) {
-        setSangatiDrawerOpen(false);
+      if (this.ragaDrawerOpen) {
+        if (this.sangatiDrawerOpen) setSangatiDrawerOpen(false);
+        if (this.practiceDrawerOpen) setPracticeDrawerOpen(false);
       }
       if (this.el.ragaIntelDrawer) {
         this.el.ragaIntelDrawer.classList.toggle("collapsed", !this.ragaDrawerOpen);
@@ -679,8 +730,9 @@ class SwaraScopeWorkbench {
     };
     const setSangatiDrawerOpen = (open) => {
       this.sangatiDrawerOpen = Boolean(open);
-      if (this.sangatiDrawerOpen && this.ragaDrawerOpen) {
-        setDrawerOpen(false);
+      if (this.sangatiDrawerOpen) {
+        if (this.ragaDrawerOpen) setDrawerOpen(false);
+        if (this.practiceDrawerOpen) setPracticeDrawerOpen(false);
       }
       if (this.el.sangatiStackDrawer) {
         this.el.sangatiStackDrawer.classList.toggle("collapsed", !this.sangatiDrawerOpen);
@@ -693,7 +745,32 @@ class SwaraScopeWorkbench {
         this.el.sangatiDrawerChevron.textContent = this.sangatiDrawerOpen ? "▾" : "▴";
       }
     };
+    const setPracticeDrawerOpen = (open) => {
+      this.practiceDrawerOpen = Boolean(open);
+      if (this.practiceDrawerOpen) {
+        if (this.ragaDrawerOpen) setDrawerOpen(false);
+        if (this.sangatiDrawerOpen) setSangatiDrawerOpen(false);
+      }
+      if (this.el.practiceLabDrawer) {
+        this.el.practiceLabDrawer.classList.toggle("collapsed", !this.practiceDrawerOpen);
+      }
+      if (this.el.practiceDrawerToggleBtn) {
+        this.el.practiceDrawerToggleBtn.classList.toggle("active", this.practiceDrawerOpen);
+        this.el.practiceDrawerToggleBtn.setAttribute("aria-expanded", String(this.practiceDrawerOpen));
+      }
+      if (this.el.practiceDrawerChevron) {
+        this.el.practiceDrawerChevron.textContent = this.practiceDrawerOpen ? "▾" : "▴";
+      }
+    };
     this._setSangatiDrawerOpen = setSangatiDrawerOpen;
+    this._setPracticeDrawerOpen = setPracticeDrawerOpen;
+
+    if (this.el.practiceDrawerToggleBtn) {
+      this.el.practiceDrawerToggleBtn.addEventListener("click", () => setPracticeDrawerOpen(!this.practiceDrawerOpen));
+    }
+    if (this.el.practiceDrawerCloseBtn) {
+      this.el.practiceDrawerCloseBtn.addEventListener("click", () => setPracticeDrawerOpen(false));
+    }
 
     if (this.el.ragaDrawerToggleBtn) {
       this.el.ragaDrawerToggleBtn.addEventListener("click", () => setDrawerOpen(!this.ragaDrawerOpen));
@@ -856,11 +933,58 @@ class SwaraScopeWorkbench {
       this.swaraView.resetZoom();
     });
 
-    // Transport buttons
+    // Transport & A-B loop buttons
     this.el.playPauseBtn.addEventListener("click", () => this.audio.togglePlay());
     document.getElementById("clearLoopBtn").addEventListener("click", () => this.clearActiveLoop());
 
-    // Speed buttons (0.5x, 0.75x, 1.0x)
+    if (this.el.loopToggleBtn) {
+      this.el.loopToggleBtn.addEventListener("click", () => {
+        const next = !this.audio.loopEnabled;
+        this.audio.setLoopEnabled(next);
+        this.swaraView.setLoopEnabled(next);
+        this.el.loopToggleBtn.classList.toggle("active", next);
+        this.el.loopToggleBtn.setAttribute("aria-pressed", String(next));
+        this.el.loopToggleBtn.textContent = next ? "Loop On" : "Loop Off";
+      });
+    }
+    if (this.el.setLoopABtn) {
+      this.el.setLoopABtn.addEventListener("click", () => {
+        const dur = this.analysisData ? this.analysisData.duration_s : 0;
+        const a = Math.max(0, this.audio.currentTime || 0);
+        const curB = this.activeLoop ? this.activeLoop.end : null;
+        const b = curB !== null && curB > a + 0.2 ? curB : Math.min(dur, a + 3.0);
+        if (b > a + 0.15) this.setActiveLoop(a, b, false);
+      });
+    }
+    if (this.el.setLoopBBtn) {
+      this.el.setLoopBBtn.addEventListener("click", () => {
+        const b = Math.max(0.2, this.audio.currentTime || 0);
+        const curA = this.activeLoop ? this.activeLoop.start : null;
+        const a = curA !== null && curA < b - 0.2 ? curA : Math.max(0, b - 3.0);
+        if (b > a + 0.15) this.setActiveLoop(a, b, false);
+      });
+    }
+    if (this.el.loopSelectionBtn) {
+      this.el.loopSelectionBtn.addEventListener("click", () => {
+        const win = this._getActiveSearchWindow();
+        if (win && win.end > win.start + 0.15) {
+          this.audio.setLoopEnabled(true);
+          this.swaraView.setLoopEnabled(true);
+          if (this.el.loopToggleBtn) {
+            this.el.loopToggleBtn.classList.add("active");
+            this.el.loopToggleBtn.textContent = "Loop On";
+          }
+          this.setActiveLoop(win.start, win.end, true);
+        }
+      });
+    }
+    if (this.el.callRespGapSelect) {
+      this.el.callRespGapSelect.addEventListener("change", (e) => {
+        this.audio.setCallResponseGapMode(e.target.value);
+      });
+    }
+
+    // Speed buttons (0.5x, 0.65x, 0.75x, 0.85x, 1.0x)
     document.querySelectorAll(".speed-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".speed-btn").forEach((b) => b.classList.remove("active"));
@@ -874,23 +998,47 @@ class SwaraScopeWorkbench {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".mix-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        const vols = this.audio.setMixMode(btn.dataset.mix);
-        this.el.volVocal.value = vols.vocal;
-        this.el.volViolin.value = vols.violin;
-        this.el.volOriginal.value = vols.original;
+        this.audio.setMixMode(btn.dataset.mix);
+        this._syncMixerUi();
       });
     });
 
-    // Manual stem volume sliders
-    const bindSlider = (sliderEl, stem) => {
-      sliderEl.addEventListener("input", (e) => {
-        this.audio.setStemVolume(stem, parseFloat(e.target.value));
+    // Synced Stem Mixer controls (Solo, Mute, Volume)
+    document.querySelectorAll("[data-stem-solo]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.audio.toggleSolo(btn.dataset.stemSolo);
         document.querySelectorAll(".mix-btn").forEach((b) => b.classList.remove("active"));
+        this._syncMixerUi();
       });
-    };
-    bindSlider(this.el.volVocal, "vocal");
-    bindSlider(this.el.volViolin, "violin");
-    bindSlider(this.el.volOriginal, "original");
+    });
+    document.querySelectorAll("[data-stem-mute]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.audio.toggleMute(btn.dataset.stemMute);
+        document.querySelectorAll(".mix-btn").forEach((b) => b.classList.remove("active"));
+        this._syncMixerUi();
+      });
+    });
+    document.querySelectorAll("[data-stem-vol]").forEach((sliderEl) => {
+      sliderEl.addEventListener("input", (e) => {
+        this.audio.setStemVolume(sliderEl.dataset.stemVol, parseFloat(e.target.value));
+        document.querySelectorAll(".mix-btn").forEach((b) => b.classList.remove("active"));
+        this._syncMixerUi();
+      });
+    });
+
+    // Live Mic Shadow & Call & Response recording controls
+    if (this.el.recordShadowBtn) {
+      this.el.recordShadowBtn.addEventListener("click", () => this._startPracticeRecording("shadow"));
+    }
+    if (this.el.callRespRecordBtn) {
+      this.el.callRespRecordBtn.addEventListener("click", () => this._startPracticeRecording("callresp"));
+    }
+    if (this.el.stopRecordBtn) {
+      this.el.stopRecordBtn.addEventListener("click", () => this._stopAndScorePractice());
+    }
+    if (this.el.clearAttemptBtn) {
+      this.el.clearAttemptBtn.addEventListener("click", () => this._clearPracticeAttempt());
+    }
   }
 
   _wireKeyboard() {
@@ -1184,12 +1332,14 @@ class SwaraScopeWorkbench {
       this.swaraView.setData(analysis, preserveViewport);
 
       if (!preserveViewport) {
-        this.audio.loadClip(clipId, analysis.duration_s);
+        this.audio.loadClip(clipId, analysis.duration_s, analysis.available_stems);
+        this._syncMixerUi();
         this.activeLoop = null;
         this.audio.clearLoop();
         this.swaraView.setLoop(null, null);
         this._clearMotifMatches();
         this._clearPhaseGhost();
+        this._clearPracticeAttempt();
         this.el.loopRangeBadge.classList.add("hidden");
         this._setKdeMode(false, analysis.kde, analysis.folded_kde);
 
@@ -1226,10 +1376,13 @@ class SwaraScopeWorkbench {
   _updateLoopBadge(startS, endS) {
     if (startS === null || endS === null || endS <= startS) {
       this.el.loopRangeBadge.classList.add("hidden");
+      if (this.el.practiceLoopLabel) this.el.practiceLoopLabel.textContent = "A–B: Auto Phrase";
       return;
     }
-    this.el.loopRangeBadge.textContent = `Loop: ${startS.toFixed(2)}s–${endS.toFixed(2)}s (${(endS - startS).toFixed(2)}s)`;
+    const txt = `${startS.toFixed(2)}s–${endS.toFixed(2)}s (${(endS - startS).toFixed(2)}s)`;
+    this.el.loopRangeBadge.textContent = `Loop: ${txt}`;
     this.el.loopRangeBadge.classList.remove("hidden");
+    if (this.el.practiceLoopLabel) this.el.practiceLoopLabel.textContent = `A–B: ${txt}`;
   }
 
   setActiveLoop(startS, endS, seekToStart = false) {
@@ -2457,6 +2610,276 @@ class SwaraScopeWorkbench {
     const velD = fmtDelta(activeStats.peakVelCps, this.pinnedGhost.peakVelCps, 0, " ¢/s");
     const durD = fmtDelta(activeStats.durationSec, this.pinnedGhost.durationSec, 2, "s");
     this.el.ghostDeltaReadout.textContent = `Span Δ ${spanD} · Peak Vel Δ ${velD} · Dur Δ ${durD}`;
+  }
+
+  _syncMixerUi() {
+    const stems = ["mix", "vocal", "violin", "drone"];
+    for (const s of stems) {
+      const avail = this.audio.availableStems.has(s);
+      const row = document.querySelector(`.mixer-row[data-stem="${s}"]`);
+      const soloBtn = document.querySelector(`[data-stem-solo="${s}"]`);
+      const muteBtn = document.querySelector(`[data-stem-mute="${s}"]`);
+      const slider = document.querySelector(`[data-stem-vol="${s}"]`);
+      const pct = document.querySelector(`[data-stem-pct="${s}"]`);
+
+      if (row) row.classList.toggle("disabled", !avail);
+      if (soloBtn) soloBtn.classList.toggle("active", Boolean(this.audio.soloed[s]));
+      if (muteBtn) muteBtn.classList.toggle("active", Boolean(this.audio.muted[s]));
+      if (slider) {
+        slider.disabled = !avail;
+        slider.value = this.audio.volumes[s] ?? 0;
+      }
+      if (pct) {
+        pct.textContent = avail ? `${Math.round((this.audio.volumes[s] ?? 0) * 100)}%` : "N/A";
+      }
+    }
+  }
+
+  _resolveUserShrutiHz() {
+    const val = this.el.userShrutiSelect ? this.el.userShrutiSelect.value : "match";
+    if (val === "match") return this.effectiveTonicHz || 138.59;
+    const hz = parseFloat(val);
+    return Number.isFinite(hz) && hz > 40 ? hz : (this.effectiveTonicHz || 138.59);
+  }
+
+  _clearPracticeAttempt() {
+    if (this._practiceAutoStopTimer) {
+      clearTimeout(this._practiceAutoStopTimer);
+      this._practiceAutoStopTimer = null;
+    }
+    if (this.mic && this.mic.isRecording) {
+      this.mic.stop();
+    }
+    this.practiceRecordMode = null;
+    this._practiceTrace = [];
+    this._practiceOrbit = [];
+    this.swaraView.setLiveUserTrace([]);
+    this.phaseView.setLiveUserOrbit([]);
+    this._setRecordingButtonsState(false);
+
+    if (this.el.liveMicReadout) this.el.liveMicReadout.textContent = "Idle";
+    if (this.el.practiceWorstBadge) this.el.practiceWorstBadge.textContent = "Record an attempt to evaluate";
+    if (this.el.scDtwMae) this.el.scDtwMae.textContent = "—";
+    if (this.el.scBias) this.el.scBias.textContent = "—";
+    if (this.el.scSpan) this.el.scSpan.textContent = "—";
+    if (this.el.scTiming) this.el.scTiming.textContent = "—";
+    if (this.el.scOctave) this.el.scOctave.textContent = "—";
+    if (this.el.practiceOverlaySvgWrap) {
+      this.el.practiceOverlaySvgWrap.innerHTML =
+        `<span class="pill-empty">Aligned Master (gold) vs. Attempt (cyan) overlay will appear here</span>`;
+    }
+  }
+
+  _setRecordingButtonsState(recording) {
+    if (this.el.recordShadowBtn) this.el.recordShadowBtn.classList.toggle("hidden", recording);
+    if (this.el.callRespRecordBtn) this.el.callRespRecordBtn.classList.toggle("hidden", recording);
+    if (this.el.stopRecordBtn) this.el.stopRecordBtn.classList.toggle("hidden", !recording);
+  }
+
+  async _startPracticeRecording(mode) {
+    if (!this.activeClipId) return;
+    const win = this._getActiveSearchWindow();
+    if (!win || (win.end - win.start) < 0.35) {
+      if (this.el.practiceMicStatus) {
+        this.el.practiceMicStatus.textContent = "Select or drag a loop >= 0.35 s first.";
+      }
+      return;
+    }
+
+    this._clearPracticeAttempt();
+    this.practiceRecordMode = mode;
+    this._practiceRefWindow = { start: win.start, end: win.end };
+
+    // Ensure A-B loop is set & pin master window as Phase Portrait ghost automatically
+    this.setActiveLoop(win.start, win.end, true);
+    this._pinCurrentPhaseGhost();
+    this._setRecordingButtonsState(true);
+
+    const userTonicHz = this._resolveUserShrutiHz();
+    const loopDur = Math.max(0.5, win.end - win.start);
+
+    const beginMicCapture = async () => {
+      this._practiceTrace = [];
+      this._practiceOrbit = [];
+      this.mic.onFrame = ({ elapsedSec, f0Hz, cents, velCps }) => {
+        if (this.el.liveMicReadout) {
+          this.el.liveMicReadout.textContent =
+            f0Hz !== null ? `${f0Hz.toFixed(1)} Hz · ${centsToSwaraLabel(cents)}` : "Unvoiced / quiet";
+        }
+        const plotT =
+          mode === "shadow"
+            ? (this.audio.currentTime || win.start)
+            : Math.min(win.end, win.start + (elapsedSec / (loopDur * 1.25)) * loopDur);
+
+        this._practiceTrace.push({ t: plotT, c: cents });
+        this.swaraView.setLiveUserTrace(this._practiceTrace);
+
+        if (cents !== null) {
+          this._practiceOrbit.push({ t: elapsedSec, c: cents, dc_dt: velCps || 0 });
+          this.phaseView.setLiveUserOrbit(this._practiceOrbit);
+        }
+      };
+
+      try {
+        await this.mic.start(userTonicHz);
+        if (this.el.practiceMicStatus) {
+          this.el.practiceMicStatus.textContent =
+            mode === "shadow"
+              ? `Recording Shadow over [${win.start.toFixed(2)}s–${win.end.toFixed(2)}s]…`
+              : `Your turn! Recording Call & Response (${(loopDur * 1.25).toFixed(1)}s)…`;
+        }
+        if (mode === "callresp") {
+          this._practiceAutoStopTimer = window.setTimeout(() => {
+            this._stopAndScorePractice();
+          }, Math.round(loopDur * 1.25 * 1000));
+        }
+      } catch (err) {
+        this._setRecordingButtonsState(false);
+        this.audio.pause();
+        if (this.el.practiceMicStatus) {
+          this.el.practiceMicStatus.textContent = `Mic error: ${err.message || err}`;
+        }
+      }
+    };
+
+    if (mode === "shadow") {
+      this.audio.setLoopEnabled(true);
+      await this.audio.play();
+      await beginMicCapture();
+    } else {
+      // Call & Response: play A-B once, then automatically record for 1.25x loop duration
+      if (this.el.practiceMicStatus) {
+        this.el.practiceMicStatus.textContent = `Listen to master phrase [${win.start.toFixed(2)}s–${win.end.toFixed(2)}s]…`;
+      }
+      await this.audio.play(() => {
+        beginMicCapture();
+      });
+    }
+  }
+
+  async _stopAndScorePractice() {
+    if (this._practiceAutoStopTimer) {
+      clearTimeout(this._practiceAutoStopTimer);
+      this._practiceAutoStopTimer = null;
+    }
+    this.audio.pause();
+    const capture = this.mic.isRecording ? this.mic.stop() : { userCents: [], hopMs: 20.0 };
+    this._setRecordingButtonsState(false);
+
+    if (!this.activeClipId || !this._practiceRefWindow) return;
+    if (!capture.userCents || capture.userCents.length === 0) {
+      if (this.el.practiceMicStatus) {
+        this.el.practiceMicStatus.textContent = "Recording stopped before mic capture began.";
+      }
+      return;
+    }
+
+    const refVoice = this.el.practiceRefVoiceSelect ? this.el.practiceRefVoiceSelect.value : "vocal";
+    if (this.el.practiceMicStatus) {
+      this.el.practiceMicStatus.textContent = "Scoring attempt via Banded DTW…";
+    }
+
+    try {
+      const res = await fetch(`/api/clips/${encodeURIComponent(this.activeClipId)}/practice_eval`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voice: refVoice,
+          t_start: this._practiceRefWindow.start,
+          t_end: this._practiceRefWindow.end,
+          user_cents: capture.userCents,
+          user_hop_ms: capture.hopMs || 20.0,
+          octave_invariant: true,
+          tonic_hz: this.effectiveTonicHz,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+
+      this._renderPracticeScorecard(data);
+      if (this.el.practiceMicStatus) {
+        this.el.practiceMicStatus.textContent =
+          `Scored (${data.voiced_coverage_pct.toFixed(0)}% voiced coverage · ${data.user_active_dur_sec.toFixed(2)}s active)`;
+      }
+    } catch (err) {
+      if (this.el.practiceMicStatus) {
+        this.el.practiceMicStatus.textContent = `Evaluation error: ${err.message || err}`;
+      }
+    }
+  }
+
+  _renderPracticeScorecard(ev) {
+    if (!ev) return;
+    if (this.el.scDtwMae) {
+      this.el.scDtwMae.textContent = ev.dtw_mae_cents !== null ? `${ev.dtw_mae_cents.toFixed(1)}¢` : "—";
+    }
+    if (this.el.scBias) {
+      if (ev.median_bias_cents !== null && ev.median_bias_cents !== undefined) {
+        const tag = ev.median_bias_cents > 5 ? "Sharp" : ev.median_bias_cents < -5 ? "Flat" : "Center";
+        const sign = ev.median_bias_cents >= 0 ? "+" : "";
+        this.el.scBias.textContent = `${sign}${ev.median_bias_cents.toFixed(1)}¢ (${tag})`;
+      } else {
+        this.el.scBias.textContent = "—";
+      }
+    }
+    if (this.el.scSpan) {
+      if (ev.user_span_cents !== null && ev.ref_span_cents !== null) {
+        this.el.scSpan.textContent = `${Math.round(ev.user_span_cents)} / ${Math.round(ev.ref_span_cents)}¢`;
+      } else {
+        this.el.scSpan.textContent = "—";
+      }
+    }
+    if (this.el.scTiming) {
+      this.el.scTiming.textContent = ev.duration_ratio !== null ? `${ev.duration_ratio.toFixed(2)}×` : "—";
+    }
+    if (this.el.scOctave) {
+      const oct = ev.octave_offset || 0;
+      this.el.scOctave.textContent = oct === 0 ? "0 oct" : `${oct > 0 ? "+" : ""}${oct} oct`;
+    }
+    if (this.el.practiceWorstBadge) {
+      this.el.practiceWorstBadge.textContent = ev.worst_window_pct
+        ? `Drift hotspot: ${ev.worst_window_pct[0]}%–${ev.worst_window_pct[1]}%`
+        : "Aligned Master (gold) vs. Attempt (cyan)";
+    }
+
+    const wrap = this.el.practiceOverlaySvgWrap;
+    if (!wrap) return;
+    const refArr = ev.aligned_ref_cents || [];
+    const usrArr = ev.aligned_user_cents || [];
+    const allVals = [...refArr, ...usrArr].filter((v) => v !== null && v !== undefined && Number.isFinite(v));
+    if (allVals.length < 2) {
+      wrap.innerHTML = `<span class="pill-empty">Insufficient aligned frames for overlay</span>`;
+      return;
+    }
+
+    let yMin = Math.min(...allVals) - 35;
+    let yMax = Math.max(...allVals) + 35;
+    if (yMax - yMin < 120) {
+      const mid = 0.5 * (yMin + yMax);
+      yMin = mid - 60;
+      yMax = mid + 60;
+    }
+
+    const w = 360;
+    const h = 76;
+    const padX = 8;
+    const padY = 6;
+    const refPath = this._buildContourPath(refArr, w, h, padX, padY, yMin, yMax);
+    const usrPath = this._buildContourPath(usrArr, w, h, padX, padY, yMin, yMax);
+
+    let worstRect = "";
+    if (ev.worst_window_pct && ev.worst_window_pct.length === 2) {
+      const x0 = padX + (ev.worst_window_pct[0] / 100) * (w - 2 * padX);
+      const x1 = padX + (ev.worst_window_pct[1] / 100) * (w - 2 * padX);
+      worstRect = `<rect x="${x0.toFixed(1)}" y="${padY}" width="${Math.max(2, x1 - x0).toFixed(1)}" height="${h - 2 * padY}" fill="rgba(251, 113, 133, 0.22)" stroke="rgba(251, 113, 133, 0.55)" stroke-width="0.8"/>`;
+    }
+
+    wrap.innerHTML =
+      `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">` +
+        worstRect +
+        `<path d="${refPath}" fill="none" stroke="#F5B041" stroke-width="1.6" stroke-dasharray="4 2"/>` +
+        `<path d="${usrPath}" fill="none" stroke="#22D3EE" stroke-width="2.0"/>` +
+      `</svg>`;
   }
 }
 

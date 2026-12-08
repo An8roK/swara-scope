@@ -35,7 +35,10 @@ from core.gamaka import (
 from core.interplay import compute_interplay
 from core.motif_search import search_motifs
 from core.pitch import hz_to_note_and_kattai
+from core.practice_eval import evaluate_practice_attempt
 from core.raga_analytics import compute_raga_profile
+
+PRACTICE_STEM_ORDER: tuple[str, ...] = ("mix", "vocal", "violin", "drone")
 
 # Known reference concert titles for clean display in the Clip Drawer
 _KNOWN_YOUTUBE_TITLES: dict[str, str] = {
@@ -140,8 +143,7 @@ def list_cached_clips(cache_dir: Path) -> list[dict[str, Any]]:
         tonic = meta.get("tonic") or {}
         coverage = meta.get("pitch_coverage") or {}
         gamaka = meta.get("gamaka") or {}
-        stems_dir = run_dir / "stems"
-        available_stems = sorted(p.stem for p in stems_dir.iterdir() if p.is_file()) if stems_dir.is_dir() else []
+        available_stems = list_available_practice_stems(cache_dir, clip_id)
 
         clips.append(
             {
@@ -180,10 +182,22 @@ def list_cached_clips(cache_dir: Path) -> list[dict[str, Any]]:
     return clips
 
 
+def list_available_practice_stems(cache_dir: Path, clip_id: str) -> list[str]:
+    """Return ordered subset of ``['mix', 'vocal', 'violin', 'drone']`` present on disk."""
+    stems_dir = cache_dir / clip_id / "stems"
+    if not stems_dir.is_dir():
+        return []
+    present: list[str] = []
+    for name in PRACTICE_STEM_ORDER:
+        if any((stems_dir / f"{name}{ext}").is_file() for ext in (".flac", ".wav")):
+            present.append(name)
+    return present
+
+
 def resolve_stem_file(cache_dir: Path, clip_id: str, stem: str) -> Path | None:
-    """Resolve an API stem name (``original``, ``vocal``, ``violin``, ``instrumental``) on disk."""
+    """Resolve an API stem name (``original``/``mix``, ``vocal``, ``violin``, ``drone``, ``instrumental``) on disk."""
     canonical = "mix" if stem.lower() == "original" else stem.lower()
-    if canonical not in {"mix", "vocal", "violin", "instrumental"}:
+    if canonical not in {"mix", "vocal", "violin", "drone", "instrumental"}:
         return None
     stems_dir = cache_dir / clip_id / "stems"
     if not stems_dir.is_dir():
@@ -828,6 +842,78 @@ def compute_motif_search_payload(
     }
 
 
+def compute_practice_eval_payload(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    voice: str = "vocal",
+    t_start: float,
+    t_end: float,
+    user_cents: list[float | None],
+    user_hop_ms: float = 20.0,
+    octave_invariant: bool = True,
+    tonic_hz: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate a live practice pitch attempt against a cached clip reference phrase."""
+    v_key = voice.strip().lower()
+    if v_key not in {"vocal", "violin"}:
+        raise ValueError(f"Unsupported voice '{voice}'. Expected 'vocal' or 'violin'.")
+    if not math.isfinite(t_start) or not math.isfinite(t_end) or t_start < 0.0 or t_end <= t_start:
+        raise ValueError(f"Invalid reference window [{t_start}, {t_end}]: require 0 <= t_start < t_end.")
+    if not math.isfinite(user_hop_ms) or user_hop_ms < 5.0 or user_hop_ms > 100.0:
+        raise ValueError(f"user_hop_ms must be within [5.0, 100.0], got {user_hop_ms}.")
+    if not user_cents:
+        raise ValueError("user_cents must not be empty.")
+
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    df = pd.read_parquet(run_dir / "pitch_curves.parquet", engine="pyarrow")
+
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    eff_tonic_hz = float(tonic_hz) if (tonic_hz is not None and tonic_hz > 0.0) else base_tonic_hz
+
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    if times.size >= 2:
+        diffs = np.diff(times)
+        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+        ref_hop_ms = float(np.median(pos_diffs) * 1000.0) if pos_diffs.size > 0 else 10.0
+    else:
+        ref_hop_ms = 10.0
+
+    raw_c = df[f"{v_key}_cents"].to_numpy(dtype=np.float64)
+    shifted_c, _ = _apply_tonic_shift(raw_c, base_tonic_hz, eff_tonic_hz)
+    voiced = df[f"{v_key}_voiced"].to_numpy(dtype=bool) & np.isfinite(shifted_c)
+    masked_c = np.where(voiced, shifted_c, np.nan)
+
+    hop_s = ref_hop_ms / 1000.0
+    s_idx = max(0, int(round(t_start / hop_s)))
+    e_idx = min(masked_c.size, int(round(t_end / hop_s)))
+    if e_idx <= s_idx:
+        raise ValueError(f"Reference window [{t_start:.3f}s, {t_end:.3f}s] is outside clip bounds.")
+
+    ref_seg = masked_c[s_idx:e_idx]
+    user_arr = np.asarray(
+        [np.nan if (v is None or not math.isfinite(float(v))) else float(v) for v in user_cents],
+        dtype=np.float64,
+    )
+
+    result = evaluate_practice_attempt(
+        ref_seg,
+        user_arr,
+        ref_hop_ms=ref_hop_ms,
+        user_hop_ms=float(user_hop_ms),
+        octave_invariant=bool(octave_invariant),
+    )
+
+    return {
+        "clip_id": clip_id,
+        "voice": v_key,
+        "t_start": round(float(t_start), 3),
+        "t_end": round(float(t_end), 3),
+        **result.to_dict(),
+    }
+
+
 def build_clip_analysis_payload(
     cache_dir: Path,
     clip_id: str,
@@ -986,6 +1072,7 @@ def build_clip_analysis_payload(
         },
         "gamaka_events": merged_events,
         "clip_gamaka": meta.get("gamaka") or {},
+        "available_stems": list_available_practice_stems(cache_dir, clip_id),
         "source": meta.get("source") or {},
     }
 

@@ -2219,6 +2219,274 @@ body {
   display: block;
 }
 
+/* Active Practice Lab — Transport A-B Loop, Synced Stem Mixer & Live Mic Shadow (v0.5.0) */
+.practice-drawer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(34, 211, 238, 0.12);
+  color: #67E8F9;
+  border: 1px solid rgba(34, 211, 238, 0.42);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.practice-drawer-btn:hover,
+.practice-drawer-btn.active {
+  background: rgba(34, 211, 238, 0.24);
+  border-color: #22D3EE;
+  color: #ECFEFF;
+  box-shadow: 0 0 12px rgba(34, 211, 238, 0.18);
+}
+
+.ab-loop-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ab-btn {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 4px 7px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.12s ease;
+}
+
+.ab-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-bright);
+}
+
+.ab-btn.active {
+  color: #FDE68A;
+  background: rgba(245, 176, 65, 0.18);
+  border-color: rgba(245, 176, 65, 0.52);
+}
+
+.gap-select {
+  padding: 3px 6px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+}
+
+.practice-drawer {
+  border-top-color: rgba(34, 211, 238, 0.50);
+}
+
+.practice-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #67E8F9;
+  background: rgba(34, 211, 238, 0.14);
+  border: 1px solid rgba(34, 211, 238, 0.36);
+  border-radius: 4px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+
+.practice-drawer-grid {
+  display: grid;
+  grid-template-columns: 1.0fr 1.05fr 1.35fr;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.mixer-channels {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  justify-content: center;
+  flex: 1 1 auto;
+}
+
+.mixer-row {
+  display: grid;
+  grid-template-columns: 44px 24px 24px 1fr 36px;
+  align-items: center;
+  gap: 6px;
+}
+
+.mixer-row.disabled {
+  opacity: 0.38;
+  pointer-events: none;
+}
+
+.mx-name {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.mx-name.vocal { color: var(--vocal-gold); }
+.mx-name.violin { color: var(--violin-cyan); }
+.mx-name.drone { color: #94A3B8; }
+
+.mx-btn {
+  width: 24px;
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+
+.mx-btn.solo-btn.active {
+  color: #090C12;
+  background: #F5B041;
+  border-color: #F5B041;
+}
+
+.mx-btn.mute-btn.active {
+  color: #FFF1F2;
+  background: #E11D48;
+  border-color: #FB7185;
+}
+
+.mx-slider {
+  width: 100%;
+  accent-color: #94A3B8;
+  cursor: pointer;
+}
+
+.mx-slider.vocal { accent-color: var(--vocal-gold); }
+.mx-slider.violin { accent-color: var(--violin-cyan); }
+
+.mx-pct {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  text-align: right;
+}
+
+.mic-config-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shruti-select {
+  flex: 1 1 auto;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.mic-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.rec-btn {
+  border-radius: 5px;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.rec-btn.shadow {
+  background: rgba(34, 211, 238, 0.16);
+  color: #67E8F9;
+  border-color: rgba(34, 211, 238, 0.48);
+}
+
+.rec-btn.shadow:hover {
+  background: rgba(34, 211, 238, 0.28);
+}
+
+.rec-btn.callresp {
+  background: rgba(167, 139, 250, 0.16);
+  color: #DDD6FE;
+  border-color: rgba(167, 139, 250, 0.48);
+}
+
+.rec-btn.callresp:hover {
+  background: rgba(167, 139, 250, 0.28);
+}
+
+.rec-btn.stop {
+  background: #E11D48;
+  color: #FFF1F2;
+  border-color: #FB7185;
+}
+
+.scorecard-metrics {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.sc-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: #090C12;
+  border: 1px solid #182132;
+  border-radius: 5px;
+  padding: 4px 6px;
+}
+
+.sc-k {
+  font-size: 8.5px;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+}
+
+.sc-v {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.practice-svg-wrap {
+  flex: 1 1 auto;
+  min-height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #090C12;
+  border: 1px solid #182132;
+  border-radius: 5px;
+  padding: 4px 6px;
+}
+
+.practice-svg-wrap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
 @media (max-width: 1180px) {
   .metrics-grid {
     grid-template-columns: repeat(2, 1fr);

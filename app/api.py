@@ -18,14 +18,16 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.analysis import (
+    PRACTICE_STEM_ORDER,
     build_clip_analysis_payload,
     compute_interplay_payload,
     compute_motif_search_payload,
     compute_phrase_metrics_payload,
+    compute_practice_eval_payload,
     compute_raga_profile_payload,
     compute_span_features_for_clip,
     list_cached_clips,
@@ -80,6 +82,16 @@ class MotifSearchRequest(BaseModel):
     top_k: int = Field(default=8, description="Max number of matches (1..25)")
     max_mae_cents: float = Field(default=160.0, description="DTW MAE upper bound in cents")
     octave_invariant: bool = Field(default=True, description="Search octave offsets (-1, 0, +1)")
+    tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
+
+
+class PracticeEvalRequest(BaseModel):
+    voice: str = Field(default="vocal", description="Reference voice ('vocal' or 'violin')")
+    t_start: float = Field(..., description="Reference phrase start time in seconds")
+    t_end: float = Field(..., description="Reference phrase end time in seconds")
+    user_cents: list[float | None] = Field(..., description="Tonic-relative cents captured by client mic")
+    user_hop_ms: float = Field(default=20.0, description="User contour hop interval in ms (5..100)")
+    octave_invariant: bool = Field(default=True, description="Evaluate octave offsets (-1, 0, +1)")
     tonic_hz: float | None = Field(default=None, gt=0.0, description="Optional live shruti Hz override")
 
 
@@ -279,6 +291,31 @@ def create_api_router(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to compute interplay: {exc}") from exc
 
+    @router.get("/clips/{clip_id}/audio")
+    async def stream_clip_audio_query(
+        clip_id: str,
+        stem: str = Query(default="mix"),
+    ) -> FileResponse:
+        _validate_clip_id(clip_id, resolved_cache)
+        stem_norm = stem.strip().lower()
+        if stem_norm not in set(PRACTICE_STEM_ORDER):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid stem '{stem}'. Expected one of {list(PRACTICE_STEM_ORDER)}.",
+            )
+        stem_file = resolve_stem_file(resolved_cache, clip_id, stem_norm)
+        if stem_file is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Audio stem '{stem_norm}' not found for clip '{clip_id}'.",
+            )
+        media_type = (
+            "audio/flac"
+            if stem_file.suffix.lower() == ".flac"
+            else (mimetypes.guess_type(str(stem_file))[0] or "audio/wav")
+        )
+        return FileResponse(stem_file, media_type=media_type)
+
     @router.get("/clips/{clip_id}/audio/{stem}")
     async def stream_clip_audio(clip_id: str, stem: str, request: Request) -> StreamingResponse:
         _validate_clip_id(clip_id, resolved_cache)
@@ -327,6 +364,26 @@ def create_api_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to run motif search: {exc}") from exc
+
+    @router.post("/clips/{clip_id}/practice_eval")
+    async def post_practice_eval(clip_id: str, body: PracticeEvalRequest) -> dict[str, Any]:
+        _validate_clip_id(clip_id, resolved_cache)
+        try:
+            return compute_practice_eval_payload(
+                resolved_cache,
+                clip_id,
+                voice=body.voice,
+                t_start=body.t_start,
+                t_end=body.t_end,
+                user_cents=body.user_cents,
+                user_hop_ms=body.user_hop_ms,
+                octave_invariant=body.octave_invariant,
+                tonic_hz=body.tonic_hz,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to evaluate practice attempt: {exc}") from exc
 
     @router.post("/annotations", status_code=201)
     async def post_annotation(body: AnnotationCreateRequest) -> dict[str, Any]:

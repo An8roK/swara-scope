@@ -105,13 +105,16 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.4.0" in res.text
+    assert "v0.5.0" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
     assert "interplayCanvas" in res.text
     assert "interplayStrip" in res.text
     assert "findSimilarBtn" in res.text
     assert "sangatiStackDrawer" in res.text
+    assert "practiceLabDrawer" in res.text
+    assert "loopToggleBtn" in res.text
+    assert "recordShadowBtn" in res.text
     assert "pinGhostBtn" in res.text
     assert "phaseCanvas" in res.text
     assert "Folded 1-Oct" in res.text
@@ -131,7 +134,7 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert len(tax["macro_states"]) == 6
     assert all(p["primitive_id"] != "dhatu" for p in tax["primitives"])
 
-    for asset in ("styles.css", "canvas.js", "audio.js", "microscope.js", "favicon.svg"):
+    for asset in ("styles.css", "canvas.js", "audio.js", "mic_tracker.js", "microscope.js", "favicon.svg"):
         asset_res = client.get(f"/static/{asset}")
         assert asset_res.status_code == 200, f"Static asset {asset} failed with {asset_res.status_code}"
         assert len(asset_res.content) > 100
@@ -223,6 +226,7 @@ def test_list_clips_and_analysis_with_live_tonic_nudge(
     )
     assert base["gamaka_events"][0]["confidence"] is None
     assert base["raga"] == "shanmukhapriya"
+    assert base["available_stems"] == ["mix", "vocal", "violin"]
 
     # Explicit ?raga=thodi query parameter
     res_thodi = client.get(f"/api/clips/{clip_id}/analysis", params={"raga": "thodi"})
@@ -322,6 +326,27 @@ def test_audio_streaming_and_http_range_206(fixture_cache_and_client: tuple[Path
 
     # Invalid stem -> 404
     assert client.get(f"/api/clips/{clip_id}/audio/mridangam").status_code == 404
+
+    # v0.5.0 query-param FileResponse audio endpoint: GET /api/clips/{clip_id}/audio?stem=mix
+    q_full = client.get(f"/api/clips/{clip_id}/audio", params={"stem": "mix"})
+    assert q_full.status_code == 200
+    assert len(q_full.content) == len(mix_disk)
+
+    q_part = client.get(
+        f"/api/clips/{clip_id}/audio",
+        params={"stem": "mix"},
+        headers={"Range": "bytes=0-511"},
+    )
+    assert q_part.status_code == 206
+    assert len(q_part.content) == 512
+    assert q_part.content == mix_disk[:512]
+
+    # Invalid stem name -> 400
+    assert client.get(f"/api/clips/{clip_id}/audio", params={"stem": "mridangam"}).status_code == 400
+    # Valid stem name absent on disk -> 404
+    assert client.get(f"/api/clips/{clip_id}/audio", params={"stem": "drone"}).status_code == 404
+    # Unknown clip -> 404
+    assert client.get("/api/clips/unknown_clip_9999/audio", params={"stem": "mix"}).status_code == 404
 
 
 def test_annotations_store_endpoints_and_deduplication(
@@ -532,6 +557,65 @@ def test_motif_search_endpoint(fixture_cache_and_client: tuple[Path, str, TestCl
     missing = client.post(
         "/api/clips/unknown_clip_9999/motif_search",
         json={"voice": "vocal", "t_start": 0.5, "t_end": 1.5},
+    )
+    assert missing.status_code == 404
+
+
+def test_practice_eval_endpoint(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
+    _, clip_id, client = fixture_cache_and_client
+
+    # Build a synthetic user attempt matching fixture vocal (300 + 85*sin(2*pi*5.5*(t-0.2))) shifted -1200c
+    t_user = np.arange(0.5, 2.5, 0.02, dtype=np.float64)
+    user_cents = [round(float(300.0 + 85.0 * np.sin(2.0 * np.pi * 5.5 * (t - 0.2)) - 1200.0), 2) for t in t_user]
+
+    res = client.post(
+        f"/api/clips/{clip_id}/practice_eval",
+        json={
+            "voice": "vocal",
+            "t_start": 0.5,
+            "t_end": 2.5,
+            "user_cents": user_cents,
+            "user_hop_ms": 20.0,
+            "octave_invariant": True,
+        },
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    json.dumps(payload, allow_nan=False)
+
+    assert payload["clip_id"] == clip_id
+    assert payload["voice"] == "vocal"
+    assert payload["octave_offset"] == -1
+    assert payload["dtw_mae_cents"] < 15.0
+    assert len(payload["aligned_ref_cents"]) == 100
+    assert len(payload["aligned_user_cents"]) == 100
+    assert len(payload["aligned_abs_err_cents"]) == 100
+
+    # Invalid voice -> 400
+    bad_voice = client.post(
+        f"/api/clips/{clip_id}/practice_eval",
+        json={"voice": "flute", "t_start": 0.5, "t_end": 2.0, "user_cents": user_cents},
+    )
+    assert bad_voice.status_code == 400
+
+    # Invalid range (t_end <= t_start) -> 400
+    bad_range = client.post(
+        f"/api/clips/{clip_id}/practice_eval",
+        json={"voice": "vocal", "t_start": 2.0, "t_end": 1.0, "user_cents": user_cents},
+    )
+    assert bad_range.status_code == 400
+
+    # All-null unvoiced attempt -> 400
+    unvoiced = client.post(
+        f"/api/clips/{clip_id}/practice_eval",
+        json={"voice": "vocal", "t_start": 0.5, "t_end": 2.0, "user_cents": [None] * 60},
+    )
+    assert unvoiced.status_code == 400
+
+    # Unknown clip -> 404
+    missing = client.post(
+        "/api/clips/unknown_clip_9999/practice_eval",
+        json={"voice": "vocal", "t_start": 0.5, "t_end": 2.0, "user_cents": user_cents},
     )
     assert missing.status_code == 404
 

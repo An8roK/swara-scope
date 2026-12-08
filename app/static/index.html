@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.4.0</span>
+          <span class="brand-badge">v0.5.0</span>
         </div>
       </div>
 
@@ -130,6 +130,10 @@
             <span id="sangatiDrawerChevron" class="drawer-chevron">▴</span>
           </button>
         </div>
+        <button id="practiceDrawerToggleBtn" class="practice-drawer-btn" type="button" aria-expanded="false" aria-controls="practiceLabDrawer" title="Toggle Active Practice Lab (Stem Mixer & Live Mic Shadow)">
+          <span>Practice Lab</span>
+          <span id="practiceDrawerChevron" class="drawer-chevron">▴</span>
+        </button>
         <button id="ragaDrawerToggleBtn" class="raga-drawer-btn" type="button" aria-expanded="false" aria-controls="ragaIntelDrawer" title="Toggle Raga Intelligence analytics drawer">
           <span>Raga Intelligence</span>
           <span id="ragaDrawerChevron" class="drawer-chevron">▴</span>
@@ -202,14 +206,11 @@
       </div>
     </section>
 
-    <!-- Synchronized Stem Mixer & Transport Bar -->
-    <section class="transport-bar" aria-label="Audio transport and stem mixer">
+    <!-- Synchronized Stem Mixer, A-B Slow-Down Loop & Transport Bar (v0.5.0) -->
+    <section class="transport-bar" aria-label="Audio transport, A-B loop, and slow-down controls">
       <div class="transport-controls">
         <button id="playPauseBtn" class="play-btn" type="button" title="Play / Pause (Space)">
           <span id="playPauseIcon">▶</span>
-        </button>
-        <button id="clearLoopBtn" class="ghost-btn" type="button" title="Clear active loop region (Esc)">
-          Clear Loop
         </button>
         <div class="time-readout">
           <span id="currentTimeLabel" class="mono-strong">00:00.00</span>
@@ -219,11 +220,26 @@
         <span id="loopRangeBadge" class="loop-badge hidden">Loop: --</span>
       </div>
 
+      <div class="ab-loop-group" aria-label="A-B loop and Call and Response controls">
+        <button id="loopToggleBtn" class="ab-btn active" type="button" aria-pressed="true" title="Toggle A-B loop On/Off">Loop On</button>
+        <button id="setLoopABtn" class="ab-btn" type="button" title="Set loop start A to current playhead">Set A</button>
+        <button id="setLoopBBtn" class="ab-btn" type="button" title="Set loop end B to current playhead">Set B</button>
+        <button id="loopSelectionBtn" class="ab-btn" type="button" title="Bind A-B loop to active selection or phrase">Loop Sel</button>
+        <button id="clearLoopBtn" class="ab-btn" type="button" title="Clear active loop region (Esc)">Clear</button>
+        <select id="callRespGapSelect" class="studio-select gap-select" aria-label="Call and Response silent gap" title="Silent gap at B before looping back to A">
+          <option value="off" selected>Gap: Off</option>
+          <option value="1.5s">Gap: 1.5s</option>
+          <option value="match">Gap: Match Loop</option>
+        </select>
+      </div>
+
       <div class="speed-group">
         <span class="field-label">Speed</span>
         <div class="segmented" role="group" aria-label="Pitch-preserved playback speed">
           <button class="seg-btn speed-btn" type="button" data-speed="0.5">0.5×</button>
+          <button class="seg-btn speed-btn" type="button" data-speed="0.65">0.65×</button>
           <button class="seg-btn speed-btn" type="button" data-speed="0.75">0.75×</button>
+          <button class="seg-btn speed-btn" type="button" data-speed="0.85">0.85×</button>
           <button class="seg-btn speed-btn active" type="button" data-speed="1.0">1.0×</button>
         </div>
       </div>
@@ -231,26 +247,11 @@
       <div class="mix-presets">
         <span class="field-label">Mix</span>
         <div class="segmented" role="group" aria-label="Stem mix presets">
-          <button class="seg-btn mix-btn active" type="button" data-mix="original">Original</button>
-          <button class="seg-btn mix-btn" type="button" data-mix="vocal">Vocal Solo</button>
-          <button class="seg-btn mix-btn" type="button" data-mix="violin">Violin Solo</button>
-          <button class="seg-btn mix-btn" type="button" data-mix="duet">Vocal + Violin</button>
+          <button class="seg-btn mix-btn active" type="button" data-mix="mix">Mix</button>
+          <button class="seg-btn mix-btn" type="button" data-mix="vocal">Vocal</button>
+          <button class="seg-btn mix-btn" type="button" data-mix="violin">Violin</button>
+          <button class="seg-btn mix-btn" type="button" data-mix="duet">Duet</button>
         </div>
-      </div>
-
-      <div class="stem-sliders">
-        <label class="slider-wrap vocal-slider">
-          <span>Voc</span>
-          <input id="volVocal" type="range" min="0" max="1" step="0.01" value="0" />
-        </label>
-        <label class="slider-wrap violin-slider">
-          <span>Vln</span>
-          <input id="volViolin" type="range" min="0" max="1" step="0.01" value="0" />
-        </label>
-        <label class="slider-wrap orig-slider">
-          <span>Mix</span>
-          <input id="volOriginal" type="range" min="0" max="1" step="0.01" value="1" />
-        </label>
       </div>
     </section>
 
@@ -534,6 +535,122 @@
         <div id="sangatiOverlaySvgWrap" class="sangati-overlay-svg-wrap"></div>
       </div>
     </section>
+
+    <!-- Collapsible Active Practice Lab Drawer (SwaraScope v0.5.0) -->
+    <section id="practiceLabDrawer" class="raga-intel-drawer practice-drawer collapsed" aria-label="Active Practice Lab Drawer">
+      <div class="raga-drawer-header">
+        <div class="raga-drawer-title-group">
+          <span class="panel-title">Active Practice Lab</span>
+          <span id="practiceLoopLabel" class="practice-badge">A–B: Auto Phrase</span>
+          <span id="practiceMicStatus" class="panel-subtitle">Ready · Synced Stem Mixer &amp; Live Mic Shadow (YIN 20 ms)</span>
+        </div>
+        <button id="practiceDrawerCloseBtn" class="ghost-btn raga-close-btn" type="button" title="Collapse Active Practice Lab">▾ Collapse</button>
+      </div>
+
+      <div class="practice-drawer-grid">
+        <!-- Pane 1: Synced Stem Mixer (Mix / Vocal / Violin / Drone) -->
+        <div class="raga-card practice-mixer-card">
+          <div class="raga-card-head">
+            <span class="metric-label">Synced Stem Mixer</span>
+            <span class="raga-card-sub">35 ms sync guard · Web Audio</span>
+          </div>
+          <div class="mixer-channels" id="stemMixerChannels">
+            <div class="mixer-row" data-stem="mix">
+              <span class="mx-name">Mix</span>
+              <button class="mx-btn solo-btn" type="button" data-stem-solo="mix" title="Solo Mix">S</button>
+              <button class="mx-btn mute-btn" type="button" data-stem-mute="mix" title="Mute Mix">M</button>
+              <input id="volOriginal" class="mx-slider" type="range" min="0" max="1" step="0.01" value="1" data-stem-vol="mix" aria-label="Mix volume" />
+              <span class="mx-pct" data-stem-pct="mix">100%</span>
+            </div>
+            <div class="mixer-row" data-stem="vocal">
+              <span class="mx-name vocal">Vocal</span>
+              <button class="mx-btn solo-btn" type="button" data-stem-solo="vocal" title="Solo Vocal">S</button>
+              <button class="mx-btn mute-btn" type="button" data-stem-mute="vocal" title="Mute Vocal">M</button>
+              <input id="volVocal" class="mx-slider vocal" type="range" min="0" max="1" step="0.01" value="0" data-stem-vol="vocal" aria-label="Vocal volume" />
+              <span class="mx-pct" data-stem-pct="vocal">0%</span>
+            </div>
+            <div class="mixer-row" data-stem="violin">
+              <span class="mx-name violin">Violin</span>
+              <button class="mx-btn solo-btn" type="button" data-stem-solo="violin" title="Solo Violin">S</button>
+              <button class="mx-btn mute-btn" type="button" data-stem-mute="violin" title="Mute Violin">M</button>
+              <input id="volViolin" class="mx-slider violin" type="range" min="0" max="1" step="0.01" value="0" data-stem-vol="violin" aria-label="Violin volume" />
+              <span class="mx-pct" data-stem-pct="violin">0%</span>
+            </div>
+            <div class="mixer-row" data-stem="drone">
+              <span class="mx-name drone">Drone</span>
+              <button class="mx-btn solo-btn" type="button" data-stem-solo="drone" title="Solo Drone">S</button>
+              <button class="mx-btn mute-btn" type="button" data-stem-mute="drone" title="Mute Drone">M</button>
+              <input id="volDrone" class="mx-slider" type="range" min="0" max="1" step="0.01" value="0" data-stem-vol="drone" aria-label="Drone volume" />
+              <span class="mx-pct" data-stem-pct="drone">N/A</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane 2: Live Mic Shadow Controls & My Shruti -->
+        <div class="raga-card practice-mic-card">
+          <div class="raga-card-head">
+            <span class="metric-label">Live Mic Shadow</span>
+            <span id="liveMicReadout" class="raga-card-sub">Idle</span>
+          </div>
+          <div class="mic-config-row">
+            <label class="field-label" for="userShrutiSelect">My Shruti</label>
+            <select id="userShrutiSelect" class="studio-select shruti-select" aria-label="My Shruti tonic selector">
+              <option value="match" selected>Match Clip Tonic</option>
+              <option value="130.81">C3 (1 kattai · 130.8 Hz)</option>
+              <option value="138.59">C#3 (1.5 kattai · 138.6 Hz)</option>
+              <option value="146.83">D3 (2 kattai · 146.8 Hz)</option>
+              <option value="155.56">D#3 (2.5 kattai · 155.6 Hz)</option>
+              <option value="164.81">E3 (3 kattai · 164.8 Hz)</option>
+              <option value="174.61">F3 (4 kattai · 174.6 Hz)</option>
+              <option value="185.00">F#3 (4.5 kattai · 185.0 Hz)</option>
+              <option value="196.00">G3 (5 kattai · 196.0 Hz)</option>
+              <option value="207.65">G#3 (5.5 kattai · 207.7 Hz)</option>
+              <option value="220.00">A3 (6 kattai · 220.0 Hz)</option>
+              <option value="233.08">A#3 (6.5 kattai · 233.1 Hz)</option>
+              <option value="246.94">B3 (7 kattai · 246.9 Hz)</option>
+              <option value="261.63">C4 (261.6 Hz)</option>
+              <option value="293.66">D4 (293.7 Hz)</option>
+              <option value="329.63">E4 (329.6 Hz)</option>
+              <option value="349.23">F4 (349.2 Hz)</option>
+              <option value="392.00">G4 (392.0 Hz)</option>
+              <option value="440.00">A4 (440.0 Hz)</option>
+              <option value="493.88">B4 (493.9 Hz)</option>
+            </select>
+          </div>
+          <div class="mic-config-row">
+            <label class="field-label" for="practiceRefVoiceSelect">Ref Stem</label>
+            <select id="practiceRefVoiceSelect" class="studio-select shruti-select" aria-label="Reference voice to score against">
+              <option value="vocal" selected>Master Vocal</option>
+              <option value="violin">Master Violin</option>
+            </select>
+          </div>
+          <div class="mic-actions-row">
+            <button id="recordShadowBtn" class="rec-btn shadow" type="button" title="Record live mic while A-B loop plays">● Record Shadow</button>
+            <button id="callRespRecordBtn" class="rec-btn callresp" type="button" title="Play A-B once, then auto-record for 1.25x duration">Call &amp; Response</button>
+            <button id="stopRecordBtn" class="rec-btn stop hidden" type="button">■ Stop &amp; Score</button>
+            <button id="clearAttemptBtn" class="ghost-btn raga-close-btn" type="button">Clear Attempt</button>
+          </div>
+        </div>
+
+        <!-- Pane 3: Practice Scorecard + Aligned Overlay SVG -->
+        <div class="raga-card practice-score-card">
+          <div class="raga-card-head">
+            <span class="metric-label">Practice Scorecard</span>
+            <span id="practiceWorstBadge" class="raga-card-sub">Record an attempt to evaluate</span>
+          </div>
+          <div class="scorecard-metrics">
+            <div class="sc-item"><span class="sc-k">DTW MAE</span><strong id="scDtwMae" class="sc-v">—</strong></div>
+            <div class="sc-item"><span class="sc-k">Bias</span><strong id="scBias" class="sc-v">—</strong></div>
+            <div class="sc-item"><span class="sc-k">Span vs Ref</span><strong id="scSpan" class="sc-v">—</strong></div>
+            <div class="sc-item"><span class="sc-k">Timing</span><strong id="scTiming" class="sc-v">—</strong></div>
+            <div class="sc-item"><span class="sc-k">Octave</span><strong id="scOctave" class="sc-v">—</strong></div>
+          </div>
+          <div id="practiceOverlaySvgWrap" class="practice-svg-wrap">
+            <span class="pill-empty">Aligned Master (gold) vs. Attempt (cyan) overlay will appear here</span>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <!-- + Analyze YouTube Clip Modal -->
@@ -604,6 +721,7 @@
   </div>
 
   <script src="/static/audio.js"></script>
+  <script src="/static/mic_tracker.js"></script>
   <script src="/static/canvas.js"></script>
   <script src="/static/microscope.js"></script>
 </body>

@@ -166,9 +166,11 @@ class SwaraCanvasView {
     this.playheadS = 0;
     this.loopStart = null;
     this.loopEnd = null;
+    this.loopEnabled = true;
     this.hoverPos = null;
     this.motifMatches = [];
     this.activeMotifRank = null;
+    this.liveUserTrace = []; // [{ t, c }] live mic shadow contour in cents
 
     // Interaction state
     this._dragMode = null; // "create" | "resize-left" | "resize-right" | "pan"
@@ -250,6 +252,16 @@ class SwaraCanvasView {
   setLoop(startS, endS) {
     this.loopStart = startS;
     this.loopEnd = endS;
+    this.render();
+  }
+
+  setLoopEnabled(enabled) {
+    this.loopEnabled = Boolean(enabled);
+    this.render();
+  }
+
+  setLiveUserTrace(points) {
+    this.liveUserTrace = Array.isArray(points) ? points : [];
     this.render();
   }
 
@@ -384,6 +396,9 @@ class SwaraCanvasView {
       }
       if (this.showVocal) {
         this._drawVoiceRibbon(ctx, this.data.vocal, "vocal");
+      }
+      if (this.liveUserTrace.length >= 2) {
+        this._drawLiveUserTrace(ctx);
       }
 
       this._drawPlayhead(ctx);
@@ -551,12 +566,15 @@ class SwaraCanvasView {
     const x2 = this.timeToX(this.loopEnd);
     const left = Math.min(x1, x2);
     const width = Math.abs(x2 - x1);
+    const active = this.loopEnabled;
 
-    ctx.fillStyle = "rgba(245, 176, 65, 0.10)";
+    ctx.fillStyle = active ? "rgba(245, 176, 65, 0.10)" : "rgba(148, 163, 184, 0.05)";
     ctx.fillRect(left, this.padTop, width, this.plotHeight());
 
-    // Luminous loop boundary rails
-    ctx.strokeStyle = "rgba(245, 176, 65, 0.78)";
+    // Luminous A-B loop boundary rails
+    ctx.save();
+    if (!active) ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = active ? "rgba(245, 176, 65, 0.82)" : "rgba(148, 163, 184, 0.50)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(left + 0.5, this.padTop);
@@ -564,11 +582,61 @@ class SwaraCanvasView {
     ctx.moveTo(left + width - 0.5, this.padTop);
     ctx.lineTo(left + width - 0.5, this.padTop + this.plotHeight());
     ctx.stroke();
+    ctx.restore();
 
-    // Small top grab handles
-    ctx.fillStyle = "#F5B041";
-    ctx.fillRect(left - 2, this.padTop, 5, 12);
-    ctx.fillRect(left + width - 3, this.padTop, 5, 12);
+    // Crisp A and B boundary flag tags
+    const tagBg = active ? "#F5B041" : "#475569";
+    const tagFg = active ? "#090C12" : "#E2E8F0";
+    ctx.font = '700 9.5px "JetBrains Mono", Consolas, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    ctx.fillStyle = tagBg;
+    ctx.fillRect(left - 6, this.padTop, 13, 14);
+    ctx.fillRect(left + width - 7, this.padTop, 13, 14);
+    ctx.fillStyle = tagFg;
+    ctx.fillText("A", left + 0.5, this.padTop + 7.5);
+    ctx.fillText("B", left + width - 0.5, this.padTop + 7.5);
+  }
+
+  _drawLiveUserTrace(ctx) {
+    const pts = this.liveUserTrace;
+    if (!pts || pts.length < 2) return;
+
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    // Soft electric cyan glow under live user contour
+    for (let pass = 0; pass < 2; pass++) {
+      ctx.strokeStyle = pass === 0 ? "rgba(34, 211, 238, 0.28)" : "#22D3EE";
+      ctx.lineWidth = pass === 0 ? 5.2 : 2.1;
+      ctx.beginPath();
+      let penDown = false;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        if (p.c === null || p.c === undefined || !Number.isFinite(p.c)) {
+          penDown = false;
+          continue;
+        }
+        if (penDown && i > 0) {
+          const prev = pts[i - 1];
+          if (Math.abs(p.c - prev.c) > 260 || (p.t - prev.t) > 0.08) {
+            penDown = false;
+          }
+        }
+        const x = this.timeToX(p.t);
+        const y = this.centsToY(p.c);
+        if (!penDown) {
+          ctx.moveTo(x, y);
+          penDown = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   _drawVoiceRibbon(ctx, voice, voiceName) {
