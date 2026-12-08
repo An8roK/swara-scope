@@ -9,9 +9,12 @@ from core.gamaka.kinematics import (
 )
 from core.gamaka.ragas import (
     RAGA_RAILS_CENTS,
+    SWARA_NAMES_12TET,
     count_distinct_swaras_crossed,
+    get_raga_rail_map,
     get_raga_rails,
     infer_raga_from_text,
+    is_known_raga,
     nearest_raga_rail_distance,
     normalize_raga_key,
 )
@@ -49,6 +52,7 @@ __all__ = [
     "PitchKinematics",
     "RAGA_RAILS_CENTS",
     "SPAN_FEATURE_KEYS",
+    "SWARA_NAMES_12TET",
     "ShadowingResult",
     "VALID_LENSES",
     "analyze_kampita",
@@ -61,8 +65,10 @@ __all__ = [
     "extract_gamaka_events",
     "extract_span_features",
     "get_primitive",
+    "get_raga_rail_map",
     "get_raga_rails",
     "infer_raga_from_text",
+    "is_known_raga",
     "nearest_raga_rail_distance",
     "normalize_raga_key",
     "project_all_lenses",

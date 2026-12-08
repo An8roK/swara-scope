@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.2.1</span>
+          <span class="brand-badge">v0.3.0-p1</span>
         </div>
       </div>
 
@@ -114,6 +114,10 @@
       </div>
 
       <div class="control-group right-aligned">
+        <button id="ragaDrawerToggleBtn" class="raga-drawer-btn" type="button" aria-expanded="false" aria-controls="ragaIntelDrawer" title="Toggle Raga Intelligence analytics drawer">
+          <span>Raga Intelligence</span>
+          <span id="ragaDrawerChevron" class="drawer-chevron">▴</span>
+        </button>
         <button id="resetZoomBtn" class="ghost-btn" type="button" title="Reset horizontal & vertical zoom">Reset View</button>
         <span class="hint-text">Click: Seek · Drag: Loop · Wheel: Zoom</span>
       </div>
@@ -136,6 +140,12 @@
           <div class="mini-segmented" role="group" aria-label="KDE view mode">
             <button id="kdeViewSyncedBtn" class="mini-seg-btn active" type="button" data-kde-view="synced">Synced</button>
             <button id="kdeViewFoldedBtn" class="mini-seg-btn" type="button" data-kde-view="folded">Folded 1-Oct</button>
+          </div>
+        </div>
+        <div id="kdeDirBar" class="kde-dir-bar hidden">
+          <div class="mini-segmented" role="group" aria-label="Folded KDE directional mode">
+            <button id="kdeDirAllBtn" class="mini-seg-btn active" type="button" data-kde-dir="all">All</button>
+            <button id="kdeDirSplitBtn" class="mini-seg-btn" type="button" data-kde-dir="directional">Ascent vs. Descent</button>
           </div>
         </div>
         <canvas id="kdeCanvas"></canvas>
@@ -355,6 +365,80 @@
             <div class="anno-right">
               <span id="annoFeedbackText" class="anno-feedback"></span>
               <span id="annoCounterPill" class="anno-counter">Dataset: 0 verified</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Raga Intelligence Drawer (SwaraScope v0.3.0-p1) -->
+    <section id="ragaIntelDrawer" class="raga-intel-drawer collapsed" aria-label="Raga Intelligence Analytics Drawer">
+      <div class="raga-drawer-header">
+        <div class="raga-drawer-title-group">
+          <span class="panel-title">Raga Intelligence</span>
+          <span id="ragaIntelRagaBadge" class="raga-intel-badge">Shanmukhapriya</span>
+          <div class="mini-segmented raga-voice-pill" role="group" aria-label="Raga Intelligence voice">
+            <button class="mini-seg-btn active" type="button" data-raga-voice="vocal">Vocal</button>
+            <button class="mini-seg-btn" type="button" data-raga-voice="violin">Violin</button>
+          </div>
+          <span id="ragaIntelMeta" class="panel-subtitle">--</span>
+        </div>
+        <button id="ragaDrawerCloseBtn" class="ghost-btn raga-close-btn" type="button" title="Collapse Raga Intelligence drawer">▾ Collapse</button>
+      </div>
+
+      <div class="raga-drawer-grid">
+        <!-- Pane 1: Swara Micro-Profile Table -->
+        <div class="raga-card raga-table-card">
+          <div class="raga-card-head">
+            <span class="metric-label">Swara Micro-Profile</span>
+            <span class="raga-card-sub">Voronoi ±75¢ · physical units</span>
+          </div>
+          <div class="raga-table-wrap">
+            <table class="raga-micro-table" id="swaraMicroTable">
+              <thead>
+                <tr>
+                  <th>Swara</th>
+                  <th>Center Δ</th>
+                  <th>Asc–Desc Δ</th>
+                  <th>IQR</th>
+                  <th>Time %</th>
+                </tr>
+              </thead>
+              <tbody id="swaraMicroTableBody">
+                <tr><td colspan="5" class="raga-empty-cell">Loading raga profile…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Pane 2: Sanchara Transition SVG Heatmap -->
+        <div class="raga-card raga-heatmap-card">
+          <div class="raga-card-head">
+            <span class="metric-label">Sanchara Matrix</span>
+            <span id="sancharaHoverInfo" class="raga-card-sub">Hover cell for From → To</span>
+          </div>
+          <div id="sancharaHeatmapWrap" class="sanchara-heatmap-wrap"></div>
+        </div>
+
+        <!-- Pane 3: Clickable Top Trigrams + Tonic Drift Sparkline -->
+        <div class="raga-card raga-right-card">
+          <div class="raga-subblock">
+            <div class="raga-card-head">
+              <span class="metric-label">Top Sanchara Trigrams</span>
+              <span id="trigramCycleHint" class="raga-card-sub">Click chip to seek &amp; cycle</span>
+            </div>
+            <div id="sancharaTrigramsWrap" class="trigrams-wrap">
+              <span class="pill-empty">No trigrams yet</span>
+            </div>
+          </div>
+
+          <div class="raga-subblock raga-drift-block">
+            <div class="raga-card-head">
+              <span class="metric-label">Tonic Drift (S/P)</span>
+              <span id="tonicDriftRange" class="raga-card-sub">10 s windows</span>
+            </div>
+            <div id="tonicDriftSparkWrap" class="drift-spark-wrap">
+              <span class="pill-empty">Insufficient S/P anchors</span>
             </div>
           </div>
         </div>

@@ -25,12 +25,15 @@ from core.gamaka import (
     compute_pitch_kinematics,
     compute_shadowing_lag,
     extract_span_features,
+    get_raga_rail_map,
     infer_raga_from_text,
+    is_known_raga,
     normalize_raga_key,
     segment_gamakas,
     summarize_macro_states,
 )
 from core.pitch import hz_to_note_and_kattai
+from core.raga_analytics import compute_raga_profile
 
 # Known reference concert titles for clean display in the Clip Drawer
 _KNOWN_YOUTUBE_TITLES: dict[str, str] = {
@@ -494,6 +497,11 @@ def find_default_phrase_window(
 _SEGMENTATION_CACHE: dict[tuple[str, str, int, float, str], tuple[GamakaSegmentationResult, GamakaSegmentationResult]] = {}
 _SEGMENTATION_CACHE_MAX = 48
 
+# Lazy-computed raga profile cache keyed by
+# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz, raga_key, voice)
+_RAGA_PROFILE_CACHE: dict[tuple[str, str, int, float, str, str], dict[str, Any]] = {}
+_RAGA_PROFILE_CACHE_MAX = 64
+
 
 def resolve_clip_raga(meta: dict[str, Any], clip_id: str, requested_raga: str | None = None) -> str:
     """Resolve effective raga key from explicit request, metadata, or inferred clip title."""
@@ -598,6 +606,80 @@ def compute_span_features_for_clip(
         raga=eff_raga,
     )
     return feats, eff_tonic_hz, eff_raga
+
+
+def compute_raga_profile_payload(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    raga: str | None = None,
+    voice: str = "vocal",
+    tonic_hz: float | None = None,
+) -> dict[str, Any]:
+    """Compute or retrieve a cached raga grammar & microtonal profile for a clip voice."""
+    voice_norm = voice.strip().lower()
+    if voice_norm not in {"vocal", "violin"}:
+        raise ValueError(f"Unsupported voice '{voice}'. Expected 'vocal' or 'violin'.")
+
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    parquet_path = run_dir / "pitch_curves.parquet"
+    mtime_ns = parquet_path.stat().st_mtime_ns if parquet_path.is_file() else 0
+
+    if raga is not None and raga.strip() != "":
+        if not is_known_raga(raga):
+            raise ValueError(f"Unrecognized raga '{raga}'.")
+        eff_raga = normalize_raga_key(raga)
+    else:
+        eff_raga = resolve_clip_raga(meta, clip_id, None)
+
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    eff_tonic_hz = float(tonic_hz) if (tonic_hz is not None and tonic_hz > 0.0) else base_tonic_hz
+
+    cache_key = (
+        str(cache_dir.resolve()),
+        clip_id,
+        mtime_ns,
+        round(eff_tonic_hz, 4),
+        eff_raga,
+        voice_norm,
+    )
+    cached = _RAGA_PROFILE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    df = pd.read_parquet(parquet_path, engine="pyarrow")
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    if times.size >= 2:
+        diffs = np.diff(times)
+        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+        hop_ms = float(np.median(pos_diffs) * 1000.0) if pos_diffs.size > 0 else 10.0
+    else:
+        hop_ms = 10.0
+
+    raw_cents = df[f"{voice_norm}_cents"].to_numpy(dtype=np.float64)
+    shifted_cents, _ = _apply_tonic_shift(raw_cents, base_tonic_hz, eff_tonic_hz)
+    voiced = df[f"{voice_norm}_voiced"].to_numpy(dtype=bool) & np.isfinite(shifted_cents)
+    masked_cents = np.where(voiced, shifted_cents, np.nan)
+
+    rail_map = get_raga_rail_map(eff_raga)
+    profile = compute_raga_profile(
+        masked_cents,
+        rail_map,
+        raga=eff_raga,
+        voice=voice_norm,
+        hop_ms=hop_ms,
+    )
+    payload = {
+        "clip_id": clip_id,
+        "tonic_hz": round(eff_tonic_hz, 3),
+        **profile.to_dict(),
+    }
+
+    if len(_RAGA_PROFILE_CACHE) >= _RAGA_PROFILE_CACHE_MAX:
+        _RAGA_PROFILE_CACHE.pop(next(iter(_RAGA_PROFILE_CACHE)))
+    _RAGA_PROFILE_CACHE[cache_key] = payload
+    return payload
 
 
 def build_clip_analysis_payload(

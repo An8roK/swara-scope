@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -104,11 +105,13 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.2.1" in res.text
+    assert "v0.3.0-p1" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
     assert "phaseCanvas" in res.text
     assert "Folded 1-Oct" in res.text
+    assert "Ascent vs. Descent" in res.text
+    assert "ragaIntelDrawer" in res.text
     assert "Fold Oct" in res.text
     assert "Ratnakara" in res.text
     assert "Dasavidha" in res.text
@@ -399,6 +402,52 @@ def test_annotations_store_endpoints_and_deduplication(
     assert summ["confusion_matrix"]["kampita"]["kampita"] == 1
     assert summ["confusion_matrix"]["kampita"]["vali_kurula"] == 1
     assert (cache_root / "annotations.jsonl").is_file()
+
+
+def test_raga_profile_endpoint(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
+    _, clip_id, client = fixture_cache_and_client
+
+    for voice in ("vocal", "violin"):
+        res = client.get(
+            f"/api/clips/{clip_id}/raga_profile",
+            params={"raga": "shanmukhapriya", "voice": voice},
+        )
+        assert res.status_code == 200
+        payload = res.json()
+        # Strict JSON finiteness check (zero NaN/Inf)
+        json.dumps(payload, allow_nan=False)
+
+        assert payload["clip_id"] == clip_id
+        assert payload["raga"] == "shanmukhapriya"
+        assert payload["voice"] == voice
+        assert len(payload["kde_grid_cents"]) == 600
+        assert len(payload["kde_all"]) == 600
+        assert len(payload["kde_ascent"]) == 600
+        assert len(payload["kde_descent"]) == 600
+        assert sum(payload["kde_all"]) * 2.0 == pytest.approx(1.0, abs=1e-4)
+        assert len(payload["swara_profiles"]) == 7
+        assert {"swara", "rail_cents", "n_frames", "residence_pct", "mode_offset_cents", "dir_shift_cents", "footprint_iqr_cents"}.issubset(
+            payload["swara_profiles"][0].keys()
+        )
+        assert {"swaras", "counts", "probs", "top_trigrams"}.issubset(payload["sanchara"].keys())
+        assert isinstance(payload["tonic_drift"], list)
+
+    # Chromatic fallback is valid
+    res_chrom = client.get(f"/api/clips/{clip_id}/raga_profile", params={"raga": "chromatic", "voice": "vocal"})
+    assert res_chrom.status_code == 200
+    assert len(res_chrom.json()["swara_profiles"]) == 12
+
+    # Invalid voice -> 400
+    bad_voice = client.get(f"/api/clips/{clip_id}/raga_profile", params={"raga": "shanmukhapriya", "voice": "flute"})
+    assert bad_voice.status_code == 400
+
+    # Unrecognized raga -> 400
+    bad_raga = client.get(f"/api/clips/{clip_id}/raga_profile", params={"raga": "not_a_real_raga", "voice": "vocal"})
+    assert bad_raga.status_code == 400
+
+    # Unknown clip -> 404
+    missing = client.get("/api/clips/unknown_clip_9999/raga_profile", params={"raga": "shanmukhapriya", "voice": "vocal"})
+    assert missing.status_code == 404
 
 
 def test_analyze_validation_and_missing_job(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:

@@ -371,6 +371,12 @@ class SwaraScopeWorkbench {
     this.selectedEventKey = null;
     this.selectedEvent = null;
     this.clipAnnotations = new Map(); // spanKey -> latest annotation record
+    this.ragaVoice = "vocal"; // "vocal" | "violin"
+    this.ragaProfile = null;
+    this.ragaDrawerOpen = false;
+    this._trigramCycleState = new Map(); // phraseKey -> last occurrence index
+    this._activeTrigramKey = null;
+    this._ragaFetchSeq = 0;
     this._phraseFetchTimer = null;
     this._jobPollTimer = null;
 
@@ -444,6 +450,20 @@ class SwaraScopeWorkbench {
       annoFeedbackText: document.getElementById("annoFeedbackText"),
       annoCounterPill: document.getElementById("annoCounterPill"),
       ragaSelect: document.getElementById("ragaSelect"),
+      kdeDirBar: document.getElementById("kdeDirBar"),
+      ragaDrawerToggleBtn: document.getElementById("ragaDrawerToggleBtn"),
+      ragaDrawerChevron: document.getElementById("ragaDrawerChevron"),
+      ragaDrawerCloseBtn: document.getElementById("ragaDrawerCloseBtn"),
+      ragaIntelDrawer: document.getElementById("ragaIntelDrawer"),
+      ragaIntelRagaBadge: document.getElementById("ragaIntelRagaBadge"),
+      ragaIntelMeta: document.getElementById("ragaIntelMeta"),
+      swaraMicroTableBody: document.getElementById("swaraMicroTableBody"),
+      sancharaHeatmapWrap: document.getElementById("sancharaHeatmapWrap"),
+      sancharaHoverInfo: document.getElementById("sancharaHoverInfo"),
+      sancharaTrigramsWrap: document.getElementById("sancharaTrigramsWrap"),
+      trigramCycleHint: document.getElementById("trigramCycleHint"),
+      tonicDriftSparkWrap: document.getElementById("tonicDriftSparkWrap"),
+      tonicDriftRange: document.getElementById("tonicDriftRange"),
       analyzeModal: document.getElementById("analyzeModal"),
       ytUrlInput: document.getElementById("ytUrlInput"),
       ytPreviewFrame: document.getElementById("ytPreviewFrame"),
@@ -525,16 +545,69 @@ class SwaraScopeWorkbench {
       btn.addEventListener("click", () => {
         document.querySelectorAll("[data-kde-view]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        this.kdeView.setViewMode(btn.dataset.kdeView);
+        const mode = btn.dataset.kdeView;
+        this.kdeView.setViewMode(mode);
+        if (this.el.kdeDirBar) {
+          this.el.kdeDirBar.classList.toggle("hidden", mode !== "folded");
+        }
       });
     });
+
+    // Folded KDE directional toggle (All | Ascent vs. Descent)
+    document.querySelectorAll("[data-kde-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-kde-dir]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.kdeView.setDirectionalMode(btn.dataset.kdeDir);
+        if (btn.dataset.kdeDir === "directional" && !this.ragaProfile && this.activeClipId) {
+          this.refreshRagaProfile();
+        }
+      });
+    });
+
+    // Collapsible Raga Intelligence Drawer toggle & Voice pill
+    const setDrawerOpen = (open) => {
+      this.ragaDrawerOpen = Boolean(open);
+      if (this.el.ragaIntelDrawer) {
+        this.el.ragaIntelDrawer.classList.toggle("collapsed", !this.ragaDrawerOpen);
+      }
+      if (this.el.ragaDrawerToggleBtn) {
+        this.el.ragaDrawerToggleBtn.classList.toggle("active", this.ragaDrawerOpen);
+        this.el.ragaDrawerToggleBtn.setAttribute("aria-expanded", String(this.ragaDrawerOpen));
+      }
+      if (this.el.ragaDrawerChevron) {
+        this.el.ragaDrawerChevron.textContent = this.ragaDrawerOpen ? "▾" : "▴";
+      }
+    };
+    if (this.el.ragaDrawerToggleBtn) {
+      this.el.ragaDrawerToggleBtn.addEventListener("click", () => setDrawerOpen(!this.ragaDrawerOpen));
+    }
+    if (this.el.ragaDrawerCloseBtn) {
+      this.el.ragaDrawerCloseBtn.addEventListener("click", () => setDrawerOpen(false));
+    }
+    document.querySelectorAll("[data-raga-voice]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._setRagaVoice(btn.dataset.ragaVoice, true);
+      });
+    });
+    if (this.el.annoVoiceSelect) {
+      this.el.annoVoiceSelect.addEventListener("change", (e) => {
+        if (e.target.value === "vocal" || e.target.value === "violin") {
+          this._setRagaVoice(e.target.value, true);
+        }
+      });
+    }
 
     // Phase portrait voice filter (Both | Vocal | Violin)
     document.querySelectorAll("[data-phase-voice]").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("[data-phase-voice]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        this.phaseView.setVoiceFilter(btn.dataset.phaseVoice);
+        const mode = btn.dataset.phaseVoice;
+        this.phaseView.setVoiceFilter(mode);
+        if (mode === "vocal" || mode === "violin") {
+          this._setRagaVoice(mode, true);
+        }
       });
     });
 
@@ -971,6 +1044,9 @@ class SwaraScopeWorkbench {
         const dEnd = analysis.view_defaults.default_phrase_end_s;
         await this.fetchPhraseMetrics(dStart, dEnd, false);
       }
+
+      // Refresh Raga Intelligence & directional KDE whenever clip, tonic, or raga updates
+      this.refreshRagaProfile();
     } catch (err) {
       this.el.statusOverlay.textContent = `Error loading clip: ${err}`;
       this.el.statusOverlay.classList.remove("hidden");
@@ -1165,6 +1241,9 @@ class SwaraScopeWorkbench {
     if (this.el.annoVoiceSelect) {
       this.el.annoVoiceSelect.value = ev.voice;
     }
+    if (ev.voice === "vocal" || ev.voice === "violin") {
+      this._setRagaVoice(ev.voice, true);
+    }
     this._renderOrnamentPills(this.currentPhraseEvents);
     this._renderTreatiseInspector(ev);
 
@@ -1265,6 +1344,358 @@ class SwaraScopeWorkbench {
       this.el.mShadowOctave.textContent = "--";
       this.el.mShadowSub.textContent = "Insufficient mutually voiced frames in window";
     }
+  }
+
+  _setRagaVoice(voice, fetchNow = false) {
+    const norm = voice === "violin" ? "violin" : "vocal";
+    const changed = norm !== this.ragaVoice;
+    this.ragaVoice = norm;
+    document.querySelectorAll("[data-raga-voice]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.ragaVoice === norm);
+    });
+    if (this.el.annoVoiceSelect && this.el.annoVoiceSelect.value !== norm) {
+      this.el.annoVoiceSelect.value = norm;
+    }
+    if (fetchNow && changed && this.activeClipId) {
+      this.refreshRagaProfile();
+    }
+  }
+
+  async refreshRagaProfile() {
+    if (!this.activeClipId) return;
+    const seq = ++this._ragaFetchSeq;
+    const ragaParam = this.activeRaga || "chromatic";
+    const params = new URLSearchParams({
+      raga: ragaParam,
+      voice: this.ragaVoice,
+    });
+    if (this.effectiveTonicHz > 0) {
+      params.set("tonic_hz", this.effectiveTonicHz.toFixed(4));
+    }
+
+    try {
+      const res = await fetch(
+        `/api/clips/${encodeURIComponent(this.activeClipId)}/raga_profile?${params.toString()}`
+      );
+      if (!res.ok) return;
+      const profile = await res.json();
+      if (seq !== this._ragaFetchSeq) return; // drop stale response
+
+      this.ragaProfile = profile;
+      this._trigramCycleState.clear();
+      this._activeTrigramKey = null;
+      this.kdeView.setRagaProfile(profile);
+      this._renderRagaIntelligence(profile);
+    } catch (_) {
+      // Ignore transient aborts during rapid raga/tonic switches
+    }
+  }
+
+  _renderRagaIntelligence(profile) {
+    if (!profile) return;
+    if (this.el.ragaIntelRagaBadge) {
+      this.el.ragaIntelRagaBadge.textContent = profile.raga || "chromatic";
+    }
+    if (this.el.ragaIntelMeta) {
+      const voiceLbl = profile.voice === "violin" ? "Violin" : "Vocal";
+      const pct = profile.n_frames > 0 ? ((100 * profile.n_voiced) / profile.n_frames).toFixed(0) : "0";
+      this.el.ragaIntelMeta.textContent =
+        `${voiceLbl} · ${profile.n_voiced}/${profile.n_frames} voiced frames (${pct}%) · hop ${Number(profile.hop_ms || 10).toFixed(1)} ms`;
+    }
+
+    this._renderSwaraMicroTable(profile.swara_profiles || []);
+    this._renderSancharaHeatmap(profile.sanchara || null);
+    this._renderSancharaTrigrams((profile.sanchara && profile.sanchara.top_trigrams) || []);
+    this._renderTonicDriftSparkline(profile.tonic_drift || []);
+  }
+
+  _renderSwaraMicroTable(profiles) {
+    const tbody = this.el.swaraMicroTableBody;
+    if (!tbody) return;
+    if (!profiles.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="raga-empty-cell">No raga rails available</td></tr>`;
+      return;
+    }
+
+    const fmtSigned = (val) => {
+      if (val === null || val === undefined || !Number.isFinite(val)) return `<span class="val-null">—</span>`;
+      const sign = val >= 0 ? "+" : "";
+      return `${sign}${val.toFixed(1)}¢`;
+    };
+    const fmtUnsigned = (val, suffix = "¢") => {
+      if (val === null || val === undefined || !Number.isFinite(val)) return `<span class="val-null">—</span>`;
+      return `${val.toFixed(1)}${suffix}`;
+    };
+
+    tbody.innerHTML = profiles
+      .map((sp) => {
+        const isAnchor = sp.swara === "S" || sp.swara === "P";
+        let dirClass = "val-null";
+        if (sp.dir_shift_cents !== null && sp.dir_shift_cents !== undefined && Number.isFinite(sp.dir_shift_cents)) {
+          if (sp.dir_shift_cents > 2.0) dirClass = "dir-pos";
+          else if (sp.dir_shift_cents < -2.0) dirClass = "dir-neg";
+          else dirClass = "";
+        }
+        return (
+          `<tr>` +
+            `<td class="swara-cell${isAnchor ? " anchor-swara" : ""}">${sp.swara}</td>` +
+            `<td>${fmtSigned(sp.mode_offset_cents)}</td>` +
+            `<td class="${dirClass}">${fmtSigned(sp.dir_shift_cents)}</td>` +
+            `<td>${fmtUnsigned(sp.footprint_iqr_cents, "¢")}</td>` +
+            `<td>${sp.residence_pct.toFixed(1)}%</td>` +
+          `</tr>`
+        );
+      })
+      .join("");
+  }
+
+  _renderSancharaHeatmap(sanchara) {
+    const wrap = this.el.sancharaHeatmapWrap;
+    if (!wrap) return;
+    const swaras = (sanchara && sanchara.swaras) || [];
+    const counts = (sanchara && sanchara.counts) || [];
+    const probs = (sanchara && sanchara.probs) || [];
+    const k = swaras.length;
+    if (k === 0) {
+      wrap.innerHTML = `<span class="pill-empty">No transitions</span>`;
+      return;
+    }
+
+    const padL = 26;
+    const padT = 20;
+    const cell = Math.max(14, Math.min(26, Math.floor(178 / k)));
+    const w = padL + k * cell + 6;
+    const h = padT + k * cell + 6;
+
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+    // Column & row headers
+    for (let i = 0; i < k; i++) {
+      const colTxt = document.createElementNS(svgNS, "text");
+      colTxt.setAttribute("x", String(padL + i * cell + cell / 2));
+      colTxt.setAttribute("y", String(padT - 6));
+      colTxt.setAttribute("text-anchor", "middle");
+      colTxt.setAttribute("fill", swaras[i] === "S" || swaras[i] === "P" ? "#F5B041" : "#94A3B8");
+      colTxt.setAttribute("font-size", k > 9 ? "8" : "9.5");
+      colTxt.setAttribute("font-family", "JetBrains Mono, Consolas, monospace");
+      colTxt.textContent = swaras[i];
+      svg.appendChild(colTxt);
+
+      const rowTxt = document.createElementNS(svgNS, "text");
+      rowTxt.setAttribute("x", String(padL - 5));
+      rowTxt.setAttribute("y", String(padT + i * cell + cell / 2 + 3));
+      rowTxt.setAttribute("text-anchor", "end");
+      rowTxt.setAttribute("fill", swaras[i] === "S" || swaras[i] === "P" ? "#F5B041" : "#94A3B8");
+      rowTxt.setAttribute("font-size", k > 9 ? "8" : "9.5");
+      rowTxt.setAttribute("font-family", "JetBrains Mono, Consolas, monospace");
+      rowTxt.textContent = swaras[i];
+      svg.appendChild(rowTxt);
+    }
+
+    for (let r = 0; r < k; r++) {
+      for (let c = 0; c < k; c++) {
+        const cnt = (counts[r] && counts[r][c]) || 0;
+        const p = (probs[r] && probs[r][c]) || 0;
+        const rect = document.createElementNS(svgNS, "rect");
+        rect.setAttribute("x", String(padL + c * cell + 1));
+        rect.setAttribute("y", String(padT + r * cell + 1));
+        rect.setAttribute("width", String(cell - 2));
+        rect.setAttribute("height", String(cell - 2));
+        rect.setAttribute("rx", "2");
+        rect.setAttribute("class", "sanchara-cell");
+
+        if (r === c) {
+          rect.setAttribute("fill", "#0D131F");
+          rect.setAttribute("stroke", "#162033");
+        } else if (cnt === 0) {
+          rect.setAttribute("fill", "#101726");
+          rect.setAttribute("stroke", "#1A2438");
+        } else {
+          const alpha = Math.min(0.92, 0.18 + 0.74 * Math.sqrt(p));
+          rect.setAttribute("fill", `rgba(45, 212, 191, ${alpha.toFixed(3)})`);
+          rect.setAttribute("stroke", "rgba(45, 212, 191, 0.45)");
+        }
+        rect.setAttribute("stroke-width", "0.75");
+
+        const tooltipText = `${swaras[r]} → ${swaras[c]}: ${cnt} (${(p * 100).toFixed(1)}%)`;
+        const titleEl = document.createElementNS(svgNS, "title");
+        titleEl.textContent = tooltipText;
+        rect.appendChild(titleEl);
+
+        rect.addEventListener("mouseenter", () => {
+          if (this.el.sancharaHoverInfo) {
+            this.el.sancharaHoverInfo.textContent = tooltipText;
+            this.el.sancharaHoverInfo.style.color = cnt > 0 ? "#5EEAD4" : "#94A3B8";
+          }
+        });
+        rect.addEventListener("mouseleave", () => {
+          if (this.el.sancharaHoverInfo) {
+            this.el.sancharaHoverInfo.textContent = "Hover cell for From → To";
+            this.el.sancharaHoverInfo.style.color = "";
+          }
+        });
+
+        svg.appendChild(rect);
+      }
+    }
+
+    wrap.innerHTML = "";
+    wrap.appendChild(svg);
+  }
+
+  _renderSancharaTrigrams(trigrams) {
+    const wrap = this.el.sancharaTrigramsWrap;
+    if (!wrap) return;
+    if (!trigrams.length) {
+      wrap.innerHTML = `<span class="pill-empty">No recurring 3-swara sancharas in this voice</span>`;
+      if (this.el.trigramCycleHint) this.el.trigramCycleHint.textContent = "Click chip to seek & cycle";
+      return;
+    }
+
+    wrap.innerHTML = "";
+    for (const tg of trigrams) {
+      const label = (tg.phrase || []).join(" → ");
+      const spans = tg.timestamps || [];
+      const chip = document.createElement("button");
+      chip.type = "button";
+      const isActive = this._activeTrigramKey === label;
+      chip.className = "trigram-chip" + (isActive ? " active" : "");
+
+      const curIdx = this._trigramCycleState.has(label) ? this._trigramCycleState.get(label) : null;
+      const occHtml = isActive && curIdx !== null && spans.length > 0
+        ? `<span class="trigram-occ">${curIdx + 1}/${spans.length}</span>`
+        : `<span class="trigram-count">(${tg.count})</span>`;
+
+      chip.innerHTML = `<span>${label}</span>${occHtml}`;
+      chip.title = `Jump to ${label} (${tg.count} occurrence${tg.count === 1 ? "" : "s"})`;
+
+      chip.addEventListener("click", () => {
+        if (!spans.length) return;
+        const prev = this._trigramCycleState.has(label) ? this._trigramCycleState.get(label) : -1;
+        const nextIdx = (prev + 1) % spans.length;
+        this._trigramCycleState.set(label, nextIdx);
+        this._activeTrigramKey = label;
+
+        const [t0, t1] = spans[nextIdx];
+        const dur = this.analysisData ? this.analysisData.duration_s : t1 + 0.15;
+        const loopStart = Math.max(0, t0);
+        const loopEnd = Math.min(dur, Math.max(t1, loopStart + 0.16));
+
+        this.swaraView.focusTimeWindow(loopStart, loopEnd);
+        this.setActiveLoop(loopStart, loopEnd, true);
+
+        if (this.el.trigramCycleHint) {
+          this.el.trigramCycleHint.textContent = `${label} · ${nextIdx + 1}/${spans.length} (${t0.toFixed(2)}s–${t1.toFixed(2)}s)`;
+        }
+        this._renderSancharaTrigrams(trigrams);
+      });
+
+      wrap.appendChild(chip);
+    }
+  }
+
+  _renderTonicDriftSparkline(points) {
+    const wrap = this.el.tonicDriftSparkWrap;
+    const rangeEl = this.el.tonicDriftRange;
+    if (!wrap) return;
+
+    if (!points || points.length === 0) {
+      wrap.innerHTML = `<span class="pill-empty">Insufficient S/P anchors</span>`;
+      if (rangeEl) rangeEl.textContent = "10 s windows";
+      return;
+    }
+
+    const drifts = points.map((p) => p.drift_cents);
+    const minD = Math.min(...drifts);
+    const maxD = Math.max(...drifts);
+    if (rangeEl) {
+      const fmt = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}¢`;
+      rangeEl.textContent = `${fmt(minD)} .. ${fmt(maxD)} (${points.length} win)`;
+    }
+
+    const w = 320;
+    const h = 56;
+    const padL = 32;
+    const padR = 10;
+    const padT = 8;
+    const padB = 12;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    const maxAbs = Math.max(12, Math.ceil(Math.max(Math.abs(minD), Math.abs(maxD)) / 5) * 5);
+    const dur = Math.max(
+      this.analysisData ? this.analysisData.duration_s : 10,
+      points[points.length - 1].t_sec + 5
+    );
+
+    const toX = (t) => padL + Math.max(0, Math.min(1, t / Math.max(1e-6, dur))) * plotW;
+    const toY = (d) => padT + (1 - (d + maxAbs) / (2 * maxAbs)) * plotH;
+    const yZero = toY(0);
+
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+
+    // Dashed 0c baseline
+    const baseLine = document.createElementNS(svgNS, "line");
+    baseLine.setAttribute("x1", String(padL));
+    baseLine.setAttribute("x2", String(padL + plotW));
+    baseLine.setAttribute("y1", yZero.toFixed(1));
+    baseLine.setAttribute("y2", yZero.toFixed(1));
+    baseLine.setAttribute("stroke", "rgba(148, 163, 184, 0.45)");
+    baseLine.setAttribute("stroke-width", "1");
+    baseLine.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(baseLine);
+
+    // Y-axis ticks (+maxAbs, 0, -maxAbs)
+    const addLabel = (x, y, txt, anchor = "end") => {
+      const el = document.createElementNS(svgNS, "text");
+      el.setAttribute("x", String(x));
+      el.setAttribute("y", String(y));
+      el.setAttribute("text-anchor", anchor);
+      el.setAttribute("fill", "#64748B");
+      el.setAttribute("font-size", "8.5");
+      el.setAttribute("font-family", "JetBrains Mono, Consolas, monospace");
+      el.textContent = txt;
+      svg.appendChild(el);
+    };
+    addLabel(padL - 4, padT + 4, `+${maxAbs}¢`);
+    addLabel(padL - 4, yZero + 3, "0¢");
+    addLabel(padL - 4, padT + plotH + 2, `-${maxAbs}¢`);
+
+    if (points.length >= 2) {
+      const poly = document.createElementNS(svgNS, "polyline");
+      poly.setAttribute(
+        "points",
+        points.map((p) => `${toX(p.t_sec).toFixed(1)},${toY(p.drift_cents).toFixed(1)}`).join(" ")
+      );
+      poly.setAttribute("fill", "none");
+      poly.setAttribute("stroke", "#2DD4BF");
+      poly.setAttribute("stroke-width", "1.7");
+      svg.appendChild(poly);
+    }
+
+    for (const p of points) {
+      const circle = document.createElementNS(svgNS, "circle");
+      circle.setAttribute("cx", toX(p.t_sec).toFixed(1));
+      circle.setAttribute("cy", toY(p.drift_cents).toFixed(1));
+      circle.setAttribute("r", "3");
+      circle.setAttribute("fill", "#5EEAD4");
+      circle.setAttribute("stroke", "#0B0E14");
+      circle.setAttribute("stroke-width", "1");
+      const title = document.createElementNS(svgNS, "title");
+      const sign = p.drift_cents >= 0 ? "+" : "";
+      title.textContent = `t=${p.t_sec.toFixed(1)}s: ${sign}${p.drift_cents.toFixed(1)}¢ (${p.n_frames} anchors)`;
+      circle.appendChild(title);
+      svg.appendChild(circle);
+    }
+
+    wrap.innerHTML = "";
+    wrap.appendChild(svg);
   }
 }
 

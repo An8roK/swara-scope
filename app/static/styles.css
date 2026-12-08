@@ -466,6 +466,16 @@ body {
   z-index: 6;
 }
 
+.kde-dir-bar {
+  position: absolute;
+  top: 26px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  z-index: 6;
+  pointer-events: auto;
+}
+
 .kde-header-left {
   display: flex;
   align-items: center;
@@ -1345,11 +1355,341 @@ body {
   background: #0D121C;
 }
 
+.raga-drawer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(45, 212, 191, 0.12);
+  color: #5EEAD4;
+  border: 1px solid rgba(45, 212, 191, 0.42);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.raga-drawer-btn:hover {
+  background: rgba(45, 212, 191, 0.22);
+  color: #CCFBF1;
+}
+
+.raga-drawer-btn.active {
+  background: rgba(45, 212, 191, 0.25);
+  border-color: #2DD4BF;
+  color: #CCFBF1;
+  box-shadow: 0 0 12px rgba(45, 212, 191, 0.18);
+}
+
+.drawer-chevron {
+  font-size: 10px;
+  opacity: 0.9;
+}
+
+/* Collapsible Raga Intelligence Drawer */
+.raga-intel-drawer {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 294px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 14px 10px;
+  background: #0C101A;
+  border-top: 1px solid rgba(45, 212, 191, 0.45);
+  box-shadow: 0 -14px 36px rgba(0, 0, 0, 0.65);
+  z-index: 40;
+  transform: translateY(0);
+  transition: transform 0.18s ease, opacity 0.18s ease;
+}
+
+.raga-intel-drawer.collapsed {
+  transform: translateY(105%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.raga-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.raga-drawer-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.raga-intel-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #5EEAD4;
+  background: rgba(45, 212, 191, 0.14);
+  border: 1px solid rgba(45, 212, 191, 0.35);
+  border-radius: 4px;
+  padding: 1px 7px;
+  text-transform: capitalize;
+  white-space: nowrap;
+}
+
+.raga-close-btn {
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+.raga-drawer-grid {
+  display: grid;
+  grid-template-columns: 1.15fr 0.95fr 1.25fr;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.raga-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.raga-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.raga-card-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.raga-table-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #334155 transparent;
+}
+
+.raga-micro-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.raga-micro-table th {
+  position: sticky;
+  top: 0;
+  background: #0F1523;
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  text-align: right;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.raga-micro-table th:first-child,
+.raga-micro-table td:first-child {
+  text-align: left;
+}
+
+.raga-micro-table td {
+  padding: 4px 6px;
+  text-align: right;
+  color: var(--text-primary);
+  border-bottom: 1px solid rgba(30, 41, 59, 0.55);
+  white-space: nowrap;
+}
+
+.raga-micro-table tr:last-child td {
+  border-bottom: none;
+}
+
+.raga-micro-table .swara-cell {
+  font-weight: 700;
+  color: #BAE6FD;
+}
+
+.raga-micro-table .swara-cell.anchor-swara {
+  color: var(--vocal-gold);
+}
+
+.raga-micro-table .dir-pos {
+  color: #2DD4BF;
+  background: rgba(45, 212, 191, 0.09);
+  border-radius: 3px;
+}
+
+.raga-micro-table .dir-neg {
+  color: #F59E0B;
+  background: rgba(245, 158, 11, 0.09);
+  border-radius: 3px;
+}
+
+.raga-micro-table .val-null {
+  color: var(--text-muted);
+}
+
+.raga-empty-cell {
+  text-align: center !important;
+  color: var(--text-muted) !important;
+  padding: 16px 8px !important;
+  font-family: var(--font-sans);
+}
+
+/* Sanchara SVG Heatmap */
+.sanchara-heatmap-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #090C12;
+  border: 1px solid #182132;
+  border-radius: 5px;
+  padding: 4px;
+  overflow: hidden;
+}
+
+.sanchara-heatmap-wrap svg {
+  width: 100%;
+  height: 100%;
+  max-height: 215px;
+  display: block;
+}
+
+.sanchara-cell {
+  cursor: pointer;
+  transition: stroke 0.1s ease;
+}
+
+.sanchara-cell:hover {
+  stroke: #E6EDF7 !important;
+  stroke-width: 1.25 !important;
+}
+
+/* Right Column: Trigrams + Tonic Drift */
+.raga-right-card {
+  gap: 8px;
+}
+
+.raga-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 0;
+}
+
+.raga-subblock:first-child {
+  flex: 1 1 56%;
+}
+
+.raga-drift-block {
+  flex: 0 0 88px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 6px;
+}
+
+.trigrams-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 5px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: #334155 transparent;
+}
+
+.trigram-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #0B0E14;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+  white-space: nowrap;
+}
+
+.trigram-chip:hover {
+  border-color: #2DD4BF;
+  background: rgba(45, 212, 191, 0.10);
+}
+
+.trigram-chip.active {
+  border-color: #2DD4BF;
+  background: rgba(45, 212, 191, 0.18);
+  color: #CCFBF1;
+  box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.35);
+}
+
+.trigram-count {
+  color: var(--text-secondary);
+  font-size: 9.5px;
+}
+
+.trigram-occ {
+  color: #2DD4BF;
+  font-weight: 700;
+  font-size: 9.5px;
+}
+
+.drift-spark-wrap {
+  flex: 1 1 auto;
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #090C12;
+  border: 1px solid #182132;
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+
+.drift-spark-wrap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
 @media (max-width: 1180px) {
   .metrics-grid {
     grid-template-columns: repeat(2, 1fr);
   }
   .hint-text {
     display: none;
+  }
+  .raga-drawer-grid {
+    grid-template-columns: 1fr 0.85fr 1fr;
   }
 }

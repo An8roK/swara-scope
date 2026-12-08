@@ -867,8 +867,10 @@ class KdeFingerprintView {
     this.padBottom = SHARED_PAD_BOTTOM;
 
     this.viewMode = "synced"; // "synced" | "folded"
+    this.directionalMode = "all"; // "all" | "directional"
     this.kde = null;
     this.foldedKde = null;
+    this.ragaProfile = null;
     this.hoveredSwaraNominal = null;
 
     this._bindEvents();
@@ -891,6 +893,20 @@ class KdeFingerprintView {
     this.hoveredSwaraNominal = null;
     if (this.hoverHud) this.hoverHud.classList.add("hidden");
     this.render();
+  }
+
+  setDirectionalMode(mode) {
+    this.directionalMode = mode === "directional" ? "directional" : "all";
+    this.hoveredSwaraNominal = null;
+    if (this.hoverHud) this.hoverHud.classList.add("hidden");
+    this.render();
+  }
+
+  setRagaProfile(profile) {
+    this.ragaProfile = profile || null;
+    if (this.viewMode === "folded" && this.directionalMode === "directional") {
+      this.render();
+    }
   }
 
   setKde(kdePayload, foldedKdePayload = null) {
@@ -1105,6 +1121,78 @@ class KdeFingerprintView {
       }
     }
 
+    // Overlay either Directional Ascent vs. Descent KDE or Dual-Voice Folded KDE on [0, 1200]
+    if (this.directionalMode === "directional") {
+      const rp = this.ragaProfile;
+      if (rp && rp.kde_grid_cents && rp.kde_grid_cents.length > 0) {
+        const gridClosed = [...rp.kde_grid_cents, 1200.0];
+        const ascRaw = [...rp.kde_ascent, rp.kde_ascent[0] || 0];
+        const descRaw = [...rp.kde_descent, rp.kde_descent[0] || 0];
+
+        let sharedMax = 0;
+        for (let i = 0; i < ascRaw.length; i++) {
+          if (ascRaw[i] > sharedMax) sharedMax = ascRaw[i];
+          if (descRaw[i] > sharedMax) sharedMax = descRaw[i];
+        }
+        const scale = sharedMax > 1e-12 ? 1.0 / sharedMax : 0.0;
+        const ascNorm = ascRaw.map((v) => v * scale);
+        const descNorm = descRaw.map((v) => v * scale);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padLeft, this.padTop, plotW, plotH);
+        ctx.clip();
+
+        this._drawDensityCurve(
+          ctx,
+          gridClosed,
+          descNorm,
+          padLeft,
+          plotW,
+          mapY,
+          -1,
+          1201,
+          "rgba(245, 158, 11, 0.94)",
+          "rgba(245, 158, 11, 0.20)"
+        );
+        this._drawDensityCurve(
+          ctx,
+          gridClosed,
+          ascNorm,
+          padLeft,
+          plotW,
+          mapY,
+          -1,
+          1201,
+          "rgba(45, 212, 191, 0.95)",
+          "rgba(45, 212, 191, 0.22)"
+        );
+
+        // Compact legend box at bottom-right inside the plot
+        const voiceTitle = rp.voice === "violin" ? "Violin" : "Vocal";
+        const legH = 34;
+        const legW = Math.min(plotW - 10, 116);
+        const legX = padLeft + plotW - legW - 4;
+        const legY = this.padTop + plotH - legH - 6;
+        ctx.fillStyle = "rgba(11, 14, 20, 0.86)";
+        ctx.strokeStyle = "rgba(51, 65, 85, 0.8)";
+        ctx.lineWidth = 1;
+        ctx.fillRect(legX, legY, legW, legH);
+        ctx.strokeRect(legX + 0.5, legY + 0.5, legW - 1, legH - 1);
+
+        ctx.font = '600 9.5px "JetBrains Mono", Consolas, monospace';
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#2DD4BF";
+        ctx.fillText(`▲ Ascent (${voiceTitle})`, legX + 6, legY + 11);
+        ctx.fillStyle = "#F59E0B";
+        ctx.fillText("▼ Descent", legX + 6, legY + 24);
+        ctx.restore();
+      }
+      this._drawAxesFooter(ctx, padLeft, plotW, plotH, "0–1200¢", "Asc vs Desc");
+      return;
+    }
+
     // Overlay folded Vocal & Violin KDE curves on [0, 1200]
     if (this.foldedKde && this.foldedKde.grid_cents && this.foldedKde.grid_cents.length > 0) {
       ctx.save();
@@ -1255,21 +1343,45 @@ class KdeFingerprintView {
         return `${off >= 0 ? "+" : ""}${off.toFixed(1)}¢`;
       };
 
-      const vLine = pk && pk.vocal_offset_cents !== null
-        ? `${fmtOff(pk.vocal_offset_cents)} (${pk.vocal_peak_cents.toFixed(1)}¢)`
-        : "—";
-      const aLine = pk && pk.violin_offset_cents !== null
-        ? `${fmtOff(pk.violin_offset_cents)} (${pk.violin_peak_cents.toFixed(1)}¢)`
-        : "—";
-      const dLine = pk && pk.delta_cents !== null
-        ? `${pk.delta_cents >= 0 ? "+" : ""}${pk.delta_cents.toFixed(1)}¢`
-        : "—";
+      if (this.directionalMode === "directional" && this.ragaProfile) {
+        const sp = (this.ragaProfile.swara_profiles || []).find(
+          (p) => Math.round(p.rail_cents) === nominal
+        );
+        const voiceLbl = this.ragaProfile.voice === "violin" ? "Violin" : "Vocal";
+        if (sp) {
+          const dirColor =
+            sp.dir_shift_cents === null
+              ? "#94A3B8"
+              : sp.dir_shift_cents >= 0
+                ? "#2DD4BF"
+                : "#F59E0B";
+          this.hoverHud.innerHTML =
+            `<div><span style="color:#E6EDF7;font-weight:700">${swaraInfo.label}</span> <span style="color:#94A3B8">(${nominal}¢ · ${voiceLbl})</span></div>` +
+            `<div style="color:#CBD5E1">Center Δ: <strong>${fmtOff(sp.mode_offset_cents)}</strong></div>` +
+            `<div style="color:${dirColor}">Asc−Desc: <strong>${fmtOff(sp.dir_shift_cents)}</strong></div>` +
+            `<div style="color:#94A3B8">IQR: ${sp.footprint_iqr_cents !== null ? `${sp.footprint_iqr_cents.toFixed(1)}¢` : "—"} · ${sp.residence_pct.toFixed(1)}%</div>`;
+        } else {
+          this.hoverHud.innerHTML =
+            `<div><span style="color:#E6EDF7;font-weight:700">${swaraInfo.label}</span> <span style="color:#94A3B8">(${nominal}¢)</span></div>` +
+            `<div style="color:#64748B">Not an active rail in ${this.ragaProfile.raga}</div>`;
+        }
+      } else {
+        const vLine = pk && pk.vocal_offset_cents !== null
+          ? `${fmtOff(pk.vocal_offset_cents)} (${pk.vocal_peak_cents.toFixed(1)}¢)`
+          : "—";
+        const aLine = pk && pk.violin_offset_cents !== null
+          ? `${fmtOff(pk.violin_offset_cents)} (${pk.violin_peak_cents.toFixed(1)}¢)`
+          : "—";
+        const dLine = pk && pk.delta_cents !== null
+          ? `${pk.delta_cents >= 0 ? "+" : ""}${pk.delta_cents.toFixed(1)}¢`
+          : "—";
 
-      this.hoverHud.innerHTML =
-        `<div><span style="color:#E6EDF7;font-weight:700">${swaraInfo.label}</span> <span style="color:#94A3B8">(${nominal}¢)</span></div>` +
-        `<div style="color:#F5B041">Vocal : ${vLine}</div>` +
-        `<div style="color:#38BDF8">Violin: ${aLine}</div>` +
-        `<div style="color:#CBD5E1">Δ (Vln − Vcl): <strong>${dLine}</strong></div>`;
+        this.hoverHud.innerHTML =
+          `<div><span style="color:#E6EDF7;font-weight:700">${swaraInfo.label}</span> <span style="color:#94A3B8">(${nominal}¢)</span></div>` +
+          `<div style="color:#F5B041">Vocal : ${vLine}</div>` +
+          `<div style="color:#38BDF8">Violin: ${aLine}</div>` +
+          `<div style="color:#CBD5E1">Δ (Vln − Vcl): <strong>${dLine}</strong></div>`;
+      }
 
       this.hoverHud.classList.remove("hidden");
       const hudW = this.hoverHud.offsetWidth || 180;

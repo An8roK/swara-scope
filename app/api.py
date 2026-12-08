@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from app.analysis import (
     build_clip_analysis_payload,
     compute_phrase_metrics_payload,
+    compute_raga_profile_payload,
     compute_span_features_for_clip,
     list_cached_clips,
     resolve_stem_file,
@@ -225,6 +226,27 @@ def create_api_router(
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to load clip analysis: {exc}") from exc
+
+    @router.get("/clips/{clip_id}/raga_profile")
+    async def get_clip_raga_profile(
+        clip_id: str,
+        raga: str | None = Query(default=None),
+        voice: str = Query(default="vocal"),
+        tonic_hz: float | None = Query(default=None, gt=0.0),
+    ) -> dict[str, Any]:
+        _validate_clip_id(clip_id, resolved_cache)
+        try:
+            return compute_raga_profile_payload(
+                resolved_cache,
+                clip_id,
+                raga=raga,
+                voice=voice,
+                tonic_hz=tonic_hz,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to compute raga profile: {exc}") from exc
 
     @router.get("/clips/{clip_id}/audio/{stem}")
     async def stream_clip_audio(clip_id: str, stem: str, request: Request) -> StreamingResponse:

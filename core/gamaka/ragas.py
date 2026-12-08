@@ -19,12 +19,41 @@ RAGA_RAILS_CENTS: dict[str, tuple[float, ...]] = {
     "mayamalavagowla": (0.0, 100.0, 400.0, 500.0, 700.0, 800.0, 1100.0),
 }
 
+SWARA_NAMES_12TET: dict[int, str] = {
+    0: "S",
+    100: "R1",
+    200: "R2",
+    300: "G2",
+    400: "G3",
+    500: "M1",
+    600: "M2",
+    700: "P",
+    800: "D1",
+    900: "D2",
+    1000: "N2",
+    1100: "N3",
+}
+
+
+def _clean_raga_token(raga: str | None) -> str:
+    if not raga:
+        return ""
+    return raga.strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+
+
+def is_known_raga(raga: str | None) -> bool:
+    """Return True if ``raga`` matches a registered canonical raga key (including ``chromatic``)."""
+    key = _clean_raga_token(raga)
+    if key in ("none", "chromatic"):
+        return True
+    return key in RAGA_RAILS_CENTS
+
 
 def normalize_raga_key(raga: str | None) -> str:
     """Normalize a user/API raga key, falling back cleanly to ``'chromatic'``."""
     if not raga:
         return "chromatic"
-    key = raga.strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+    key = _clean_raga_token(raga)
     if key in ("", "none", "auto"):
         return "chromatic"
     if key in RAGA_RAILS_CENTS:
@@ -39,6 +68,15 @@ def normalize_raga_key(raga: str | None) -> str:
 def get_raga_rails(raga: str | None = "chromatic") -> tuple[float, ...]:
     """Return tonic-relative swara rails (in cents mod 1200c) for ``raga``."""
     return RAGA_RAILS_CENTS[normalize_raga_key(raga)]
+
+
+def get_raga_rail_map(raga: str | None = "chromatic") -> dict[str, float]:
+    """Return an ordered ``{swara_name: rail_cents}`` map for ``raga``."""
+    rails = get_raga_rails(raga)
+    return {
+        SWARA_NAMES_12TET.get(int(round(c)) % 1200, f"{int(round(c))}c"): float(c)
+        for c in sorted(rails, key=lambda v: float(v) % 1200.0)
+    }
 
 
 def infer_raga_from_text(text: str | None) -> str:
