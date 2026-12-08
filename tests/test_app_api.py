@@ -105,9 +105,11 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.3.0-p1" in res.text
+    assert "v0.3.0" in res.text
     assert "swaraCanvas" in res.text
     assert "kdeCanvas" in res.text
+    assert "interplayCanvas" in res.text
+    assert "interplayStrip" in res.text
     assert "phaseCanvas" in res.text
     assert "Folded 1-Oct" in res.text
     assert "Ascent vs. Descent" in res.text
@@ -447,6 +449,28 @@ def test_raga_profile_endpoint(fixture_cache_and_client: tuple[Path, str, TestCl
 
     # Unknown clip -> 404
     missing = client.get("/api/clips/unknown_clip_9999/raga_profile", params={"raga": "shanmukhapriya", "voice": "vocal"})
+    assert missing.status_code == 404
+
+
+def test_interplay_endpoint(fixture_cache_and_client: tuple[Path, str, TestClient]) -> None:
+    _, clip_id, client = fixture_cache_and_client
+
+    res = client.get(f"/api/clips/{clip_id}/interplay")
+    assert res.status_code == 200
+    payload = res.json()
+    json.dumps(payload, allow_nan=False)
+
+    assert payload["clip_id"] == clip_id
+    assert {"summary", "windows", "role_spans"}.issubset(payload.keys())
+    summary = payload["summary"]
+    assert {"median_shadow_lag_ms", "median_aligned_mae_cents", "role_shares_pct"}.issubset(summary.keys())
+    assert sum(summary["role_shares_pct"].values()) == pytest.approx(100.0, abs=0.05)
+    assert len(payload["windows"]) >= 1
+    assert len(payload["role_spans"]) >= 1
+    assert {"t_start", "t_end", "role", "mean_lag_ms", "mean_mae_cents"}.issubset(payload["role_spans"][0].keys())
+
+    # Unknown clip -> 404
+    missing = client.get("/api/clips/unknown_clip_9999/interplay")
     assert missing.status_code == 404
 
 

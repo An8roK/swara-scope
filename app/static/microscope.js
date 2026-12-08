@@ -377,6 +377,8 @@ class SwaraScopeWorkbench {
     this._trigramCycleState = new Map(); // phraseKey -> last occurrence index
     this._activeTrigramKey = null;
     this._ragaFetchSeq = 0;
+    this._interplayFetchSeq = 0;
+    this.interplayData = null;
     this._phraseFetchTimer = null;
     this._jobPollTimer = null;
 
@@ -390,6 +392,11 @@ class SwaraScopeWorkbench {
       this.swaraView,
       document.getElementById("kdeHoverHud")
     );
+    this.interplayView = new InterplayRibbonView(
+      document.getElementById("interplayCanvas"),
+      this.swaraView,
+      document.getElementById("interplayHoverHud")
+    );
     this.phaseView = new PhasePortraitView(document.getElementById("phaseCanvas"));
 
     this._cacheDom();
@@ -401,6 +408,7 @@ class SwaraScopeWorkbench {
     window.addEventListener("resize", () => {
       this.swaraView.resize();
       this.kdeView.resize();
+      this.interplayView.resize();
       this.phaseView.resize();
     });
 
@@ -464,6 +472,11 @@ class SwaraScopeWorkbench {
       trigramCycleHint: document.getElementById("trigramCycleHint"),
       tonicDriftSparkWrap: document.getElementById("tonicDriftSparkWrap"),
       tonicDriftRange: document.getElementById("tonicDriftRange"),
+      ipMedianLag: document.getElementById("ipMedianLag"),
+      ipAlignedMae: document.getElementById("ipAlignedMae"),
+      ipRoleShares: document.getElementById("ipRoleShares"),
+      ipSparkRange: document.getElementById("ipSparkRange"),
+      interplayLagSparkWrap: document.getElementById("interplayLagSparkWrap"),
       analyzeModal: document.getElementById("analyzeModal"),
       ytUrlInput: document.getElementById("ytUrlInput"),
       ytPreviewFrame: document.getElementById("ytPreviewFrame"),
@@ -482,6 +495,7 @@ class SwaraScopeWorkbench {
   _wireCallbacks() {
     this.audio.onTimeUpdate = (t) => {
       this.swaraView.setPlayhead(t);
+      this.interplayView.setPlayhead(t);
       this.phaseView.setPlayhead(t);
       this.el.currentTimeLabel.textContent = fmtClock(t);
     };
@@ -492,8 +506,12 @@ class SwaraScopeWorkbench {
 
     this.swaraView.onViewportChange = () => {
       this.kdeView.render();
+      this.interplayView.render();
     };
     this.swaraView.onSeek = (t) => {
+      this.audio.seek(t);
+    };
+    this.interplayView.onSeek = (t) => {
       this.audio.seek(t);
     };
     this.swaraView.onLoopChange = (start, end) => {
@@ -1045,8 +1063,9 @@ class SwaraScopeWorkbench {
         await this.fetchPhraseMetrics(dStart, dEnd, false);
       }
 
-      // Refresh Raga Intelligence & directional KDE whenever clip, tonic, or raga updates
+      // Refresh Raga Intelligence, directional KDE & Dual-Voice Interplay whenever clip/tonic/raga updates
       this.refreshRagaProfile();
+      this.refreshInterplay();
     } catch (err) {
       this.el.statusOverlay.textContent = `Error loading clip: ${err}`;
       this.el.statusOverlay.classList.remove("hidden");
@@ -1074,6 +1093,7 @@ class SwaraScopeWorkbench {
     this.activeLoop = { start: startS, end: endS };
     this.audio.setLoop(startS, endS);
     this.swaraView.setLoop(startS, endS);
+    this.interplayView.render();
     this._updateLoopBadge(startS, endS);
     if (seekToStart) this.audio.seek(startS);
 
@@ -1087,6 +1107,7 @@ class SwaraScopeWorkbench {
     this.activeLoop = null;
     this.audio.clearLoop();
     this.swaraView.setLoop(null, null);
+    this.interplayView.render();
     this._updateLoopBadge(null, null);
     if (this.analysisData) {
       this._setKdeMode(false, this.analysisData.kde, this.analysisData.folded_kde);
@@ -1693,6 +1714,154 @@ class SwaraScopeWorkbench {
       circle.appendChild(title);
       svg.appendChild(circle);
     }
+
+    wrap.innerHTML = "";
+    wrap.appendChild(svg);
+  }
+
+  async refreshInterplay() {
+    if (!this.activeClipId) return;
+    const seq = ++this._interplayFetchSeq;
+    const params = new URLSearchParams();
+    if (this.effectiveTonicHz > 0) {
+      params.set("tonic_hz", this.effectiveTonicHz.toFixed(4));
+    }
+    const qs = params.toString() ? `?${params.toString()}` : "";
+
+    try {
+      const res = await fetch(`/api/clips/${encodeURIComponent(this.activeClipId)}/interplay${qs}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (seq !== this._interplayFetchSeq) return;
+
+      this.interplayData = data;
+      this.interplayView.setData(data);
+      this._renderInterplaySummary(data);
+      this._renderInterplayLagSparkline(data.windows || []);
+    } catch (_) {
+      // Ignore transient fetch aborts
+    }
+  }
+
+  _renderInterplaySummary(data) {
+    const s = (data && data.summary) || {};
+    if (this.el.ipMedianLag) {
+      this.el.ipMedianLag.textContent =
+        s.median_shadow_lag_ms !== null && s.median_shadow_lag_ms !== undefined
+          ? `${s.median_shadow_lag_ms >= 0 ? "+" : ""}${s.median_shadow_lag_ms.toFixed(0)} ms`
+          : "—";
+    }
+    if (this.el.ipAlignedMae) {
+      this.el.ipAlignedMae.textContent =
+        s.median_aligned_mae_cents !== null && s.median_aligned_mae_cents !== undefined
+          ? `${s.median_aligned_mae_cents.toFixed(1)}¢`
+          : "—";
+    }
+    if (this.el.ipRoleShares) {
+      const shares = s.role_shares_pct || {};
+      const shortName = {
+        vocal_solo: "VocSolo",
+        violin_solo: "VlnSolo",
+        unison: "Unison",
+        shadowing: "Shadow",
+        independent_or_drone: "Drone/Ind",
+      };
+      const top = Object.entries(shares)
+        .filter(([, pct]) => pct > 0.4)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([k, pct]) => `${shortName[k] || k} ${Math.round(pct)}%`)
+        .join(" · ");
+      this.el.ipRoleShares.textContent = top || "No active windows";
+    }
+  }
+
+  _renderInterplayLagSparkline(windows) {
+    const wrap = this.el.interplayLagSparkWrap;
+    const rangeEl = this.el.ipSparkRange;
+    if (!wrap) return;
+
+    const validLags = windows.filter((w) => w.lag_ms !== null && w.lag_ms !== undefined && Number.isFinite(w.lag_ms));
+    if (validLags.length === 0) {
+      wrap.innerHTML = `<span class="pill-empty">No correlated lag windows</span>`;
+      if (rangeEl) rangeEl.textContent = "0 ms ref";
+      return;
+    }
+
+    const lagVals = validLags.map((w) => w.lag_ms);
+    const minL = Math.min(0, ...lagVals);
+    const maxL = Math.max(0, ...lagVals);
+    if (rangeEl) {
+      const lo = Math.min(...lagVals);
+      const hi = Math.max(...lagVals);
+      rangeEl.textContent = `${lo >= 0 ? "+" : ""}${Math.round(lo)}..${hi >= 0 ? "+" : ""}${Math.round(hi)} ms`;
+    }
+
+    const yMin = Math.min(-100, Math.floor((minL - 40) / 100) * 100);
+    const yMax = Math.max(300, Math.ceil((maxL + 40) / 100) * 100);
+    const dur = Math.max(
+      this.analysisData ? this.analysisData.duration_s : 1,
+      windows.length ? windows[windows.length - 1].t_end : 1
+    );
+
+    const w = 220;
+    const h = 34;
+    const padL = 4;
+    const padR = 4;
+    const padT = 3;
+    const padB = 3;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    const toX = (t) => padL + Math.max(0, Math.min(1, t / Math.max(1e-6, dur))) * plotW;
+    const toY = (v) => padT + (1 - (v - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+    const yZero = toY(0);
+
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+
+    // Dashed 0 ms unison reference line
+    const zeroLine = document.createElementNS(svgNS, "line");
+    zeroLine.setAttribute("x1", String(padL));
+    zeroLine.setAttribute("x2", String(padL + plotW));
+    zeroLine.setAttribute("y1", yZero.toFixed(1));
+    zeroLine.setAttribute("y2", yZero.toFixed(1));
+    zeroLine.setAttribute("stroke", "rgba(52, 211, 153, 0.45)");
+    zeroLine.setAttribute("stroke-width", "1");
+    zeroLine.setAttribute("stroke-dasharray", "3 2");
+    svg.appendChild(zeroLine);
+
+    // Build separate contiguous polylines leaving clean gaps where lag_ms is null
+    let segPts = [];
+    const flushSeg = () => {
+      if (segPts.length >= 2) {
+        const poly = document.createElementNS(svgNS, "polyline");
+        poly.setAttribute("points", segPts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "));
+        poly.setAttribute("fill", "none");
+        poly.setAttribute("stroke", "#A78BFA");
+        poly.setAttribute("stroke-width", "1.5");
+        svg.appendChild(poly);
+      } else if (segPts.length === 1) {
+        const dot = document.createElementNS(svgNS, "circle");
+        dot.setAttribute("cx", segPts[0][0].toFixed(1));
+        dot.setAttribute("cy", segPts[0][1].toFixed(1));
+        dot.setAttribute("r", "1.7");
+        dot.setAttribute("fill", "#A78BFA");
+        svg.appendChild(dot);
+      }
+      segPts = [];
+    };
+
+    for (const win of windows) {
+      if (win.lag_ms === null || win.lag_ms === undefined || !Number.isFinite(win.lag_ms)) {
+        flushSeg();
+      } else {
+        segPts.push([toX(win.t_center), toY(win.lag_ms)]);
+      }
+    }
+    flushSeg();
 
     wrap.innerHTML = "";
     wrap.appendChild(svg);

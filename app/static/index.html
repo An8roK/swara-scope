@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.3.0-p1</span>
+          <span class="brand-badge">v0.3.0</span>
         </div>
       </div>
 
@@ -152,6 +152,40 @@
         <div id="kdeHoverHud" class="hover-hud hidden"></div>
       </div>
     </main>
+
+    <!-- Playhead-Synced Interplay Ribbon & Shadow-Lag Sparkline (v0.3.0) -->
+    <section class="interplay-strip" id="interplayStrip" aria-label="Dual-voice interplay and shadowing strip">
+      <div class="interplay-ribbon-pane" id="interplayRibbonPane">
+        <div class="interplay-canvas-row">
+          <canvas id="interplayCanvas"></canvas>
+          <div id="interplayHoverHud" class="hover-hud hidden"></div>
+        </div>
+        <div class="interplay-summary-row">
+          <div class="interplay-legend" aria-label="Interplay role legend">
+            <span class="ip-leg-item"><i class="ip-dot" style="background:#F5B041"></i>Voc Solo</span>
+            <span class="ip-leg-item"><i class="ip-dot" style="background:#38BDF8"></i>Vln Solo</span>
+            <span class="ip-leg-item"><i class="ip-dot" style="background:#34D399"></i>Unison</span>
+            <span class="ip-leg-item"><i class="ip-dot" style="background:#A78BFA"></i>Shadowing</span>
+            <span class="ip-leg-item"><i class="ip-dot" style="background:#475569"></i>Drone/Ind</span>
+          </div>
+          <div class="interplay-pills">
+            <span class="ip-pill"><span class="ip-pk">Shadow Lag</span> <strong id="ipMedianLag">--</strong></span>
+            <span class="ip-pill"><span class="ip-pk">Aligned MAE</span> <strong id="ipAlignedMae">--</strong></span>
+            <span id="ipRoleShares" class="ip-shares-text">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="interplay-spark-pane" id="interplaySparkPane">
+        <div class="ip-spark-head">
+          <span class="ip-spark-title">Lag (ms)</span>
+          <span id="ipSparkRange" class="ip-spark-sub">0 ms ref</span>
+        </div>
+        <div id="interplayLagSparkWrap" class="ip-spark-wrap">
+          <span class="pill-empty">Loading…</span>
+        </div>
+      </div>
+    </section>
 
     <!-- Synchronized Stem Mixer & Transport Bar -->
     <section class="transport-bar" aria-label="Audio transport and stem mixer">

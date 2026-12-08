@@ -1401,8 +1401,222 @@ class KdeFingerprintView {
   }
 }
 
+const INTERPLAY_ROLE_META = {
+  vocal_solo: { color: "#F5B041", fill: "rgba(245, 176, 65, 0.78)", label: "Vocal Solo" },
+  violin_solo: { color: "#38BDF8", fill: "rgba(56, 189, 248, 0.78)", label: "Violin Solo" },
+  unison: { color: "#34D399", fill: "rgba(52, 211, 153, 0.80)", label: "Unison" },
+  shadowing: { color: "#A78BFA", fill: "rgba(167, 139, 250, 0.82)", label: "Shadowing" },
+  independent_or_drone: { color: "#475569", fill: "rgba(71, 85, 105, 0.52)", label: "Drone / Indep." },
+};
+
+class InterplayRibbonView {
+  constructor(canvasEl, swaraView, hoverHudEl = null) {
+    this.canvas = canvasEl;
+    this.ctx = canvasEl.getContext("2d");
+    this.swaraView = swaraView;
+    this.hoverHud = hoverHudEl;
+
+    this.data = null;
+    this.playheadS = 0;
+    this.onSeek = null;
+
+    this._bindEvents();
+    this.resize();
+  }
+
+  resize() {
+    const rect = this.canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    this.cssWidth = Math.max(100, rect.width);
+    this.cssHeight = Math.max(20, rect.height);
+    this.canvas.width = Math.round(this.cssWidth * dpr);
+    this.canvas.height = Math.round(this.cssHeight * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.render();
+  }
+
+  setData(interplayData) {
+    this.data = interplayData || null;
+    this.render();
+  }
+
+  setPlayhead(timeS) {
+    this.playheadS = timeS;
+    this.render();
+  }
+
+  _plotBounds() {
+    const padLeft = this.swaraView.padLeft;
+    const padRight = this.swaraView.padRight;
+    const plotW = Math.max(10, this.cssWidth - padLeft - padRight);
+    return { padLeft, padRight, plotW };
+  }
+
+  _timeToX(t) {
+    const { padLeft, plotW } = this._plotBounds();
+    const span = Math.max(1e-6, this.swaraView.tMax - this.swaraView.tMin);
+    return padLeft + ((t - this.swaraView.tMin) / span) * plotW;
+  }
+
+  _xToTime(x) {
+    const { padLeft, plotW } = this._plotBounds();
+    const frac = (x - padLeft) / plotW;
+    return this.swaraView.tMin + frac * (this.swaraView.tMax - this.swaraView.tMin);
+  }
+
+  render() {
+    const ctx = this.ctx;
+    const w = this.cssWidth;
+    const h = this.cssHeight;
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.fillStyle = "#0A0E16";
+    ctx.fillRect(0, 0, w, h);
+
+    const { padLeft, plotW } = this._plotBounds();
+    const barY = 4;
+    const barH = Math.max(10, h - 8);
+
+    // Left gutter label aligned with Swara-Canvas Y-axis labels
+    ctx.fillStyle = "#64748B";
+    ctx.font = '700 8.5px "Inter", sans-serif';
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillText("INTERPLAY", padLeft - 7, h * 0.5);
+
+    // Plot track background
+    ctx.fillStyle = "#111726";
+    ctx.fillRect(padLeft, barY, plotW, barH);
+
+    if (this.data && Array.isArray(this.data.role_spans)) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, barY, plotW, barH);
+      ctx.clip();
+
+      for (const sp of this.data.role_spans) {
+        if (sp.t_end < this.swaraView.tMin || sp.t_start > this.swaraView.tMax) continue;
+        const x0 = Math.max(padLeft, this._timeToX(sp.t_start));
+        const x1 = Math.min(padLeft + plotW, this._timeToX(sp.t_end));
+        const segW = Math.max(1.5, x1 - x0);
+        const meta = INTERPLAY_ROLE_META[sp.role] || INTERPLAY_ROLE_META.independent_or_drone;
+        ctx.fillStyle = meta.fill;
+        ctx.fillRect(x0, barY, segW, barH);
+
+        // Subtle separator tick between adjacent spans
+        ctx.fillStyle = "rgba(11, 14, 20, 0.55)";
+        ctx.fillRect(x0, barY, 1, barH);
+      }
+
+      // Active loop highlight echoed onto ribbon
+      if (
+        this.swaraView.loopStart !== null &&
+        this.swaraView.loopEnd !== null &&
+        this.swaraView.loopEnd > this.swaraView.loopStart
+      ) {
+        const lx1 = this._timeToX(this.swaraView.loopStart);
+        const lx2 = this._timeToX(this.swaraView.loopEnd);
+        ctx.strokeStyle = "rgba(245, 176, 65, 0.85)";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(lx1 + 0.5, barY + 0.5, Math.max(1, lx2 - lx1 - 1), barH - 1);
+      }
+
+      // Synced live playhead line
+      const px = this._timeToX(this.playheadS);
+      if (px >= padLeft && px <= padLeft + plotW) {
+        ctx.strokeStyle = "rgba(248, 250, 252, 0.95)";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(px + 0.5, 0);
+        ctx.lineTo(px + 0.5, h);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    ctx.strokeStyle = "#1E293B";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padLeft + 0.5, barY + 0.5, plotW - 1, barH - 1);
+  }
+
+  _findNearestWindow(t) {
+    const wins = this.data?.windows;
+    if (!wins || wins.length === 0) return null;
+    let best = wins[0];
+    let bestDist = Math.abs(t - best.t_center);
+    for (let i = 1; i < wins.length; i++) {
+      const d = Math.abs(t - wins[i].t_center);
+      if (d < bestDist) {
+        best = wins[i];
+        bestDist = d;
+      }
+    }
+    return best;
+  }
+
+  _bindEvents() {
+    this.canvas.addEventListener("click", (e) => {
+      if (!this.swaraView.data) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const { padLeft, plotW } = this._plotBounds();
+      if (x < padLeft || x > padLeft + plotW) return;
+      const t = Math.max(0, Math.min(this.swaraView.duration, this._xToTime(x)));
+      if (this.onSeek) this.onSeek(t);
+    });
+
+    this.canvas.addEventListener("mousemove", (e) => {
+      if (!this.hoverHud || !this.data) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const { padLeft, plotW } = this._plotBounds();
+      if (x < padLeft || x > padLeft + plotW) {
+        this.hoverHud.classList.add("hidden");
+        return;
+      }
+
+      const t = Math.max(0, Math.min(this.swaraView.duration, this._xToTime(x)));
+      const win = this._findNearestWindow(t);
+      if (!win) {
+        this.hoverHud.classList.add("hidden");
+        return;
+      }
+
+      const meta = INTERPLAY_ROLE_META[win.role] || INTERPLAY_ROLE_META.independent_or_drone;
+      const lagTxt = win.lag_ms !== null && win.lag_ms !== undefined
+        ? `${win.lag_ms >= 0 ? "+" : ""}${win.lag_ms.toFixed(0)} ms`
+        : "—";
+      const corrTxt = win.corr_r !== null && win.corr_r !== undefined
+        ? win.corr_r.toFixed(2)
+        : "—";
+      const octTxt = win.octave_offset !== null && win.octave_offset !== undefined
+        ? `${win.octave_offset >= 0 ? "+" : ""}${win.octave_offset} oct`
+        : "—";
+      const maeTxt = win.aligned_mae_cents !== null && win.aligned_mae_cents !== undefined
+        ? `${win.aligned_mae_cents.toFixed(1)}¢`
+        : "—";
+
+      this.hoverHud.innerHTML =
+        `<div><span style="color:${meta.color};font-weight:700">${meta.label}</span> <span style="color:#94A3B8">t=${t.toFixed(2)}s</span></div>` +
+        `<div>Lag: <strong>${lagTxt}</strong> · r: <strong>${corrTxt}</strong> · Oct: <strong>${octTxt}</strong> · MAE: <strong>${maeTxt}</strong></div>`;
+
+      this.hoverHud.classList.remove("hidden");
+      const hudW = this.hoverHud.offsetWidth || 260;
+      const left = Math.max(8, Math.min(this.cssWidth - hudW - 8, x + 12));
+      this.hoverHud.style.left = `${left}px`;
+      this.hoverHud.style.top = `-52px`;
+    });
+
+    this.canvas.addEventListener("mouseleave", () => {
+      if (this.hoverHud) this.hoverHud.classList.add("hidden");
+    });
+  }
+}
+
 window.SwaraCanvasView = SwaraCanvasView;
 window.KdeFingerprintView = KdeFingerprintView;
+window.InterplayRibbonView = InterplayRibbonView;
+window.INTERPLAY_ROLE_META = INTERPLAY_ROLE_META;
 window.centsToSwaraLabel = centsToSwaraLabel;
 window.GAMAKA_MACRO_COLORS = GAMAKA_MACRO_COLORS;
 window.formatTreatiseLabel = formatTreatiseLabel;

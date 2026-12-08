@@ -32,6 +32,7 @@ from core.gamaka import (
     segment_gamakas,
     summarize_macro_states,
 )
+from core.interplay import compute_interplay
 from core.pitch import hz_to_note_and_kattai
 from core.raga_analytics import compute_raga_profile
 
@@ -502,6 +503,11 @@ _SEGMENTATION_CACHE_MAX = 48
 _RAGA_PROFILE_CACHE: dict[tuple[str, str, int, float, str, str], dict[str, Any]] = {}
 _RAGA_PROFILE_CACHE_MAX = 64
 
+# Lazy-computed dual-voice interplay cache keyed by
+# (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz)
+_INTERPLAY_CACHE: dict[tuple[str, str, int, float], dict[str, Any]] = {}
+_INTERPLAY_CACHE_MAX = 48
+
 
 def resolve_clip_raga(meta: dict[str, Any], clip_id: str, requested_raga: str | None = None) -> str:
     """Resolve effective raga key from explicit request, metadata, or inferred clip title."""
@@ -679,6 +685,63 @@ def compute_raga_profile_payload(
     if len(_RAGA_PROFILE_CACHE) >= _RAGA_PROFILE_CACHE_MAX:
         _RAGA_PROFILE_CACHE.pop(next(iter(_RAGA_PROFILE_CACHE)))
     _RAGA_PROFILE_CACHE[cache_key] = payload
+    return payload
+
+
+def compute_interplay_payload(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    tonic_hz: float | None = None,
+) -> dict[str, Any]:
+    """Compute or retrieve cached dual-voice interplay & shadowing analytics for a clip."""
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    parquet_path = run_dir / "pitch_curves.parquet"
+    mtime_ns = parquet_path.stat().st_mtime_ns if parquet_path.is_file() else 0
+
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    eff_tonic_hz = float(tonic_hz) if (tonic_hz is not None and tonic_hz > 0.0) else base_tonic_hz
+
+    cache_key = (
+        str(cache_dir.resolve()),
+        clip_id,
+        mtime_ns,
+        round(eff_tonic_hz, 4),
+    )
+    cached = _INTERPLAY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    df = pd.read_parquet(parquet_path, engine="pyarrow")
+    times = df["time_s"].to_numpy(dtype=np.float64)
+    if times.size >= 2:
+        diffs = np.diff(times)
+        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+        hop_ms = float(np.median(pos_diffs) * 1000.0) if pos_diffs.size > 0 else 10.0
+    else:
+        hop_ms = 10.0
+
+    voc_raw = df["vocal_cents"].to_numpy(dtype=np.float64)
+    vln_raw = df["violin_cents"].to_numpy(dtype=np.float64)
+    voc_shifted, _ = _apply_tonic_shift(voc_raw, base_tonic_hz, eff_tonic_hz)
+    vln_shifted, _ = _apply_tonic_shift(vln_raw, base_tonic_hz, eff_tonic_hz)
+
+    voc_voiced = df["vocal_voiced"].to_numpy(dtype=bool) & np.isfinite(voc_shifted)
+    vln_voiced = df["violin_voiced"].to_numpy(dtype=bool) & np.isfinite(vln_shifted)
+    voc_masked = np.where(voc_voiced, voc_shifted, np.nan)
+    vln_masked = np.where(vln_voiced, vln_shifted, np.nan)
+
+    result = compute_interplay(voc_masked, vln_masked, hop_ms=hop_ms)
+    payload = {
+        "clip_id": clip_id,
+        "tonic_hz": round(eff_tonic_hz, 3),
+        **result.to_dict(),
+    }
+
+    if len(_INTERPLAY_CACHE) >= _INTERPLAY_CACHE_MAX:
+        _INTERPLAY_CACHE.pop(next(iter(_INTERPLAY_CACHE)))
+    _INTERPLAY_CACHE[cache_key] = payload
     return payload
 
 
