@@ -19,7 +19,7 @@ from core.gamaka.kinematics import PitchKinematics
 from core.ingest.loader import load_wav, save_wav
 from core.pitch.extractor import PitchCurve
 
-SCHEMA_VERSION = "0.1.0"
+SCHEMA_VERSION = "0.1.1"
 
 
 def compute_file_sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:

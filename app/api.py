@@ -357,9 +357,13 @@ def create_api_router(cache_dir: Path, model_dir: Path) -> APIRouter:
                 },
                 "gamaka": {
                     "vocal_kampita_rate_hz": round(vocal_kampita.oscillation_rate_hz, 3),
+                    "vocal_kampita_excursion_cents": round(vocal_kampita.kampita_excursion_cents, 2),
                     "vocal_kampita_p2p_cents": round(vocal_kampita.peak_to_peak_cents, 2),
+                    "vocal_phrase_span_cents": round(vocal_kampita.phrase_span_cents, 2),
                     "violin_kampita_rate_hz": round(violin_kampita.oscillation_rate_hz, 3),
+                    "violin_kampita_excursion_cents": round(violin_kampita.kampita_excursion_cents, 2),
                     "violin_kampita_p2p_cents": round(violin_kampita.peak_to_peak_cents, 2),
+                    "violin_phrase_span_cents": round(violin_kampita.phrase_span_cents, 2),
                     "shadowing_lag_ms": None if shadowing.aligned_frames == 0 else round(shadowing.lag_ms, 2),
                     "shadowing_lag_std_ms": None if shadowing.aligned_frames == 0 else round(shadowing.lag_std_ms, 2),
                     "shadowing_octave_shift_cents": shadowing.octave_shift_cents,

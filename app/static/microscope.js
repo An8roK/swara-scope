@@ -136,8 +136,9 @@ class PhasePortraitView {
     for (let i = 1; i < n; i++) {
       const p0 = pts[i - 1];
       const p1 = pts[i];
-      // Break orbit across unvoiced gaps (> 80 ms) or large pitch discontinuities
-      if (p1.t - p0.t > 0.08 || Math.abs(p1.c - p0.c) > 280) continue;
+      // Lift stroke cleanly across unvoiced gaps (> 20 ms) or discontinuous pitch jumps (> 220c)
+      // to eliminate artificial hourglass slashes across the phase portrait.
+      if ((p1.t - p0.t) > 0.022 || Math.abs(p1.c - p0.c) > 220) continue;
       const alpha = 0.25 + 0.65 * (i / n);
       ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
       ctx.lineWidth = 1.45;
@@ -672,14 +673,17 @@ class SwaraScopeWorkbench {
     this.el.mVocalRate.textContent = fmtNum(m.vocal.kampita_rate_hz, 2, " Hz");
     this.el.mViolinRate.textContent = fmtNum(m.violin.kampita_rate_hz, 2, " Hz");
 
-    this.el.mVocalP2P.textContent = fmtNum(m.vocal.peak_to_peak_cents, 1, "¢");
-    this.el.mViolinP2P.textContent = fmtNum(m.violin.peak_to_peak_cents, 1, "¢");
+    const vLocal = m.vocal.kampita_excursion_cents ?? m.vocal.peak_to_peak_cents;
+    const aLocal = m.violin.kampita_excursion_cents ?? m.violin.peak_to_peak_cents;
+    this.el.mVocalP2P.textContent = fmtNum(vLocal, 1, "¢");
+    this.el.mViolinP2P.textContent = fmtNum(aLocal, 1, "¢");
     this.el.mExcursionSub.textContent =
       `Half-swing: Vocal ±${fmtNum(m.vocal.excursion_amplitude_cents, 1, "¢")} · Violin ±${fmtNum(m.violin.excursion_amplitude_cents, 1, "¢")}`;
 
     const fmtAnchor = (v) => {
       if (v.anchor_cents === null || v.anchor_cents === undefined) return "Unvoiced in window";
-      return `${centsToSwaraLabel(v.anchor_cents)} · [${v.trough_cents.toFixed(0)}¢ .. ${v.crest_cents.toFixed(0)}¢]`;
+      const span = v.phrase_span_cents !== undefined ? ` · Span ${v.phrase_span_cents.toFixed(0)}¢` : "";
+      return `${centsToSwaraLabel(v.anchor_cents)} [${v.trough_cents.toFixed(0)}..${v.crest_cents.toFixed(0)}¢]${span}`;
     };
     this.el.mVocalAnchor.textContent = fmtAnchor(m.vocal);
     this.el.mViolinAnchor.textContent = fmtAnchor(m.violin);

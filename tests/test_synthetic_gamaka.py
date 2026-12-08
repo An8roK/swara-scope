@@ -27,7 +27,8 @@ from core.gamaka import (
     compute_pitch_kinematics,
     compute_shadowing_lag,
 )
-from core.pitch import detect_tonic, extract_dual_voice_pitch
+from core.pitch import detect_tonic, extract_dual_voice_pitch, extract_f0
+from core.pitch.extractor import _prune_micro_blips, _reject_octave_spikes
 from core.separation import attenuate_tanpura_drone
 
 SR = 44100
@@ -223,17 +224,118 @@ def test_tanpura_comb_attenuation_suppresses_stationary_drone(
     combined = (0.65 * violin + 0.35 * drone).astype(np.float32)
     cleaned = attenuate_tanpura_drone(combined, SR, TRUE_TONIC_HZ)
 
-    # During violin rest tail (5.6s .. 6.1s), stationary drone energy should drop sharply
+    # During violin rest tail (5.6s .. 6.1s), stationary drone energy should drop >= 15 dB
     rest_slice = slice(int(5.6 * SR), int(6.1 * SR))
     rms_before = float(np.sqrt(np.mean(combined[rest_slice] ** 2)))
     rms_after = float(np.sqrt(np.mean(cleaned[rest_slice] ** 2)))
     attenuation_db = 20.0 * math.log10((rms_before + 1e-9) / (rms_after + 1e-9))
-    assert attenuation_db >= 10.0, f"Expected >= 10 dB drone suppression, got {attenuation_db:.2f} dB"
+    assert attenuation_db >= 15.0, f"Expected >= 15 dB drone suppression, got {attenuation_db:.2f} dB"
 
-    # During active violin kampita (2.0s .. 4.0s), dynamic violin energy remains strong
+    # During active violin kampita (2.0s .. 4.0s), dynamic FM melody amplitude remains strong
     active_slice = slice(int(2.0 * SR), int(4.0 * SR))
     active_rms = float(np.sqrt(np.mean(cleaned[active_slice] ** 2)))
     assert active_rms > 0.15, f"Violin signal over-attenuated during active phrase (RMS={active_rms:.4f})"
+
+
+def test_stationary_drone_silence_gap_stays_unvoiced_after_gating() -> None:
+    """Stationary tanpura + shruti-box drone during a violin rest must stay unvoiced after subtraction + gate."""
+    duration_s = 6.0
+    n_samples = int(round(duration_s * SR))
+    t = np.arange(n_samples, dtype=np.float64) / float(SR)
+
+    # Active FM-modulated violin phrase on [0.4s .. 2.6s], followed by pure drone rest [2.6s .. 6.0s]
+    env = np.zeros_like(t)
+    active = (t >= 0.4) & (t <= 2.6)
+    env[active] = 1.0
+    cents = 400.0 + 75.0 * np.sin(2.0 * np.pi * 5.0 * t)
+    f0 = TRUE_TONIC_HZ * np.power(2.0, cents / 1200.0)
+    violin = _synthesize_harmonic_voice(f0, env, SR, (0.9, 0.75, 0.5, 0.35, 0.2))
+
+    # Rich tanpura + shruti-box drone (Sa, Pa, upper Sa + reed overtones)
+    drone = _synthesize_tanpura_drone(duration_s, TRUE_TONIC_HZ, SR)
+    shruti_upper = (0.12 * np.sin(2.0 * np.pi * (2.0 * TRUE_TONIC_HZ) * t)).astype(np.float32)
+    drone_bed = drone + shruti_upper
+
+    mix_stem = (0.70 * violin + 0.35 * drone_bed).astype(np.float32)
+    cleaned = attenuate_tanpura_drone(mix_stem, SR, TRUE_TONIC_HZ)
+
+    # Verify >= 15 dB drone suppression during the rest gap [3.2s .. 5.6s]
+    gap_sl = slice(int(3.2 * SR), int(5.6 * SR))
+    rms_pre = float(np.sqrt(np.mean(mix_stem[gap_sl] ** 2)))
+    rms_post = float(np.sqrt(np.mean(cleaned[gap_sl] ** 2)))
+    supp_db = 20.0 * math.log10((rms_pre + 1e-9) / (rms_post + 1e-9))
+    assert supp_db >= 15.0, f"Expected >= 15 dB drone suppression in gap, got {supp_db:.2f} dB"
+
+    curve = extract_f0(cleaned, SR, TRUE_TONIC_HZ)
+    gap_mask = (curve.times_s >= 3.0) & (curve.times_s <= 5.6)
+    active_mask = (curve.times_s >= 0.7) & (curve.times_s <= 2.3)
+
+    gap_voiced_pct = 100.0 * float(np.mean(curve.voiced[gap_mask]))
+    active_voiced_pct = 100.0 * float(np.mean(curve.voiced[active_mask]))
+    assert gap_voiced_pct <= 2.0, f"Drone rest gap leaked {gap_voiced_pct:.1f}% spurious voiced frames"
+    assert active_voiced_pct >= 90.0, f"Active violin phrase over-gated ({active_voiced_pct:.1f}% voiced)"
+
+    # Unit check on micro-blip pruning (<= 3 frames) and 1-2 frame octave-spike rejection
+    blip_mask = np.array([False, True, True, True, False, True, True, True, True, False])
+    pruned = _prune_micro_blips(blip_mask, min_run_frames=4)
+    assert pruned.tolist() == [False, False, False, False, False, True, True, True, True, False]
+
+    spike_cents = np.array([300.0, 305.0, 1500.0, 302.0, 298.0, 1495.0, 1505.0, 300.0, 301.0])
+    spike_voiced = np.ones_like(spike_cents, dtype=bool)
+    cleaned_v = _reject_octave_spikes(spike_cents, spike_voiced)
+    assert cleaned_v.tolist() == [True, True, False, True, True, False, False, True, True]
+
+
+def test_multinote_phrase_700c_span_recovers_local_170c_kampita() -> None:
+    """A 700c S-to-P multi-note phrase with embedded 5.5 Hz +/-85c kampita recovers 170 +/- 10c locally."""
+    duration_s = 6.0
+    n_samples = int(round(duration_s * SR))
+    t = np.arange(n_samples, dtype=np.float64) / float(SR)
+
+    cents_true = np.zeros_like(t)
+    env = np.zeros_like(t)
+
+    # 0.2s..1.4s: Sa (0c)
+    m1 = (t >= 0.2) & (t < 1.4)
+    cents_true[m1] = 0.0
+    env[m1] = 1.0
+
+    # 1.4s..1.7s: smooth glide S (0c) -> G2 (300c)
+    m2 = (t >= 1.4) & (t < 1.7)
+    cents_true[m2] = 300.0 * (t[m2] - 1.4) / 0.3
+    env[m2] = 1.0
+
+    # 1.7s..4.1s: embedded 5.5 Hz +/-85c kampita (170c p2p) around G2 (300c)
+    m3 = (t >= 1.7) & (t < 4.1)
+    cents_true[m3] = 300.0 + TRUE_EXCURSION_CENTS * np.sin(2.0 * np.pi * TRUE_KAMPITA_HZ * (t[m3] - 1.7))
+    env[m3] = 1.0
+
+    # 4.1s..4.4s: smooth glide G2 (300c) -> P (700c)
+    m4 = (t >= 4.1) & (t < 4.4)
+    cents_true[m4] = 300.0 + 400.0 * (t[m4] - 4.1) / 0.3
+    env[m4] = 1.0
+
+    # 4.4s..5.6s: sustained P (700c)
+    m5 = (t >= 4.4) & (t < 5.6)
+    cents_true[m5] = 700.0
+    env[m5] = 1.0
+
+    f0_true = TRUE_TONIC_HZ * np.power(2.0, cents_true / 1200.0)
+    wav = _synthesize_harmonic_voice(f0_true, env, SR, (1.0, 0.65, 0.42, 0.25, 0.15))
+
+    curve = extract_f0(wav, SR, TRUE_TONIC_HZ)
+    metrics = analyze_kampita(curve.times_s, curve.cents, curve.voiced)
+
+    assert metrics.is_kampita is True
+    assert abs(metrics.oscillation_rate_hz - TRUE_KAMPITA_HZ) <= 0.2, (
+        f"Expected {TRUE_KAMPITA_HZ} +/- 0.2 Hz, got {metrics.oscillation_rate_hz:.3f} Hz"
+    )
+    assert abs(metrics.kampita_excursion_cents - 170.0) <= 10.0, (
+        f"Expected local kampita excursion 170 +/- 10c (not 700c span), got {metrics.kampita_excursion_cents:.2f}c"
+    )
+    assert metrics.phrase_span_cents >= 650.0, (
+        f"Expected overall S-to-P phrase_span_cents >= 650c, got {metrics.phrase_span_cents:.1f}c"
+    )
 
 
 def test_content_addressed_cache_roundtrip(

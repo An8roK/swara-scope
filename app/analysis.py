@@ -269,7 +269,11 @@ def find_default_phrase_window(
     df: pd.DataFrame,
     window_s: float = 5.0,
 ) -> tuple[float, float]:
-    """Select an expressive ~5 s default phrase with strong Vocal + Violin activity."""
+    """Select an active ~5 s phrase, preferring overlapping Vocal + Violin motion.
+
+    Requires genuine melodic pitch movement (not stationary drone or tacet gaps)
+    and falls back cleanly to peak Vocal activity when Violin is silent.
+    """
     times = df["time_s"].to_numpy(dtype=np.float64)
     if times.size < 2:
         return 0.0, 0.0
@@ -282,17 +286,32 @@ def find_default_phrase_window(
     vv = df["vocal_voiced"].to_numpy(dtype=bool)
     av = df["violin_voiced"].to_numpy(dtype=bool)
     v_vel = np.nan_to_num(df["vocal_velocity_cps"].to_numpy(dtype=np.float64), nan=0.0)
+    a_vel = np.nan_to_num(df["violin_velocity_cps"].to_numpy(dtype=np.float64), nan=0.0)
 
-    # Prefer windows where both voices are active and vocal pitch exhibits dynamic gamakas
-    activity = (
-        1.5 * (vv & av).astype(np.float64)
-        + 0.8 * vv.astype(np.float64)
-        + 0.4 * av.astype(np.float64)
-        + 0.4 * np.clip(np.abs(v_vel) / 2000.0, 0.0, 1.0)
-    )
-    csum = np.concatenate(([0.0], np.cumsum(activity)))
-    scores = csum[win_frames:] - csum[:-win_frames]
-    best_idx = int(np.argmax(scores))
+    # Smooth melodic motion indicator (caps extreme glitches while rewarding real gamakas)
+    v_motion = vv.astype(np.float64) * (0.45 + 0.55 * np.clip(np.abs(v_vel) / 1400.0, 0.0, 1.0))
+    a_motion = av.astype(np.float64) * (0.45 + 0.55 * np.clip(np.abs(a_vel) / 1400.0, 0.0, 1.0))
+    overlap = (vv & av).astype(np.float64)
+
+    def _window_sum(arr: np.ndarray) -> np.ndarray:
+        csum = np.concatenate(([0.0], np.cumsum(arr)))
+        return csum[win_frames:] - csum[:-win_frames]
+
+    overlap_ratio = _window_sum(overlap) / float(win_frames)
+    vocal_score = _window_sum(v_motion)
+    violin_score = _window_sum(a_motion)
+    duet_score = 1.6 * _window_sum(overlap) + 1.0 * vocal_score + 0.9 * violin_score
+
+    # Prefer windows where both Vocal and Violin are genuinely active (>= 35% overlap)
+    strong_duet = overlap_ratio >= 0.35
+    if np.any(strong_duet):
+        masked = np.where(strong_duet, duet_score, -1.0)
+        best_idx = int(np.argmax(masked))
+    elif float(np.max(vocal_score)) > 0.1 * win_frames:
+        best_idx = int(np.argmax(vocal_score + 0.25 * violin_score))
+    else:
+        best_idx = int(np.argmax(violin_score + vocal_score))
+
     start_s = float(times[best_idx])
     end_s = min(duration_s, start_s + window_s)
     return round(start_s, 2), round(end_s, 2)
@@ -470,8 +489,10 @@ def _summarize_voice_phrase(
         "voiced_frames": int(valid_cents.size),
         "voiced_pct": round(100.0 * float(np.mean(voiced)), 2) if voiced.size else 0.0,
         "kampita_rate_hz": round(float(kampita.oscillation_rate_hz), 3),
+        "kampita_excursion_cents": round(float(kampita.kampita_excursion_cents), 2),
         "peak_to_peak_cents": round(float(kampita.peak_to_peak_cents), 2),
         "excursion_amplitude_cents": round(float(kampita.excursion_amplitude_cents), 2),
+        "phrase_span_cents": round(float(kampita.phrase_span_cents), 2),
         "is_kampita": bool(kampita.is_kampita),
         "anchor_cents": None if anchor_cents is None else round(anchor_cents, 1),
         "median_cents": None if median_cents is None else round(median_cents, 1),

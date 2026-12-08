@@ -51,8 +51,8 @@ class SeparationConfig:
     roformer_overlap: int = 2
     demucs_shifts: int = 1
     vram_budget_gb: float = DEFAULT_VRAM_BUDGET_GB
-    drone_attenuation_strength: float = 0.92
-    drone_over_subtraction: float = 1.65
+    drone_attenuation_strength: float = 1.0
+    drone_over_subtraction: float = 2.2
     sample_rate: int = 44100
 
 

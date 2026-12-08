@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cache-dir", type=Path, default=REPO_ROOT / ".cache", help="Artifact cache directory")
     parser.add_argument("--model-dir", type=Path, default=REPO_ROOT / "models", help="Model checkpoint directory")
     parser.add_argument("--stem-format", choices=("flac", "wav"), default="flac", help="Cached stem audio format")
-    parser.add_argument("--no-cache", action="store_true", help="Re-run even if cache entry already exists")
+    parser.add_argument("--no-cache", "--force", dest="no_cache", action="store_true", help="Force re-run even if cache entry exists")
     return parser
 
 
@@ -267,9 +267,13 @@ def run_smoke_test(args: argparse.Namespace) -> int:
             },
             "gamaka": {
                 "vocal_kampita_rate_hz": round(vocal_kampita.oscillation_rate_hz, 3),
+                "vocal_kampita_excursion_cents": round(vocal_kampita.kampita_excursion_cents, 2),
                 "vocal_kampita_p2p_cents": round(vocal_kampita.peak_to_peak_cents, 2),
+                "vocal_phrase_span_cents": round(vocal_kampita.phrase_span_cents, 2),
                 "violin_kampita_rate_hz": round(violin_kampita.oscillation_rate_hz, 3),
+                "violin_kampita_excursion_cents": round(violin_kampita.kampita_excursion_cents, 2),
                 "violin_kampita_p2p_cents": round(violin_kampita.peak_to_peak_cents, 2),
+                "violin_phrase_span_cents": round(violin_kampita.phrase_span_cents, 2),
                 "shadowing_lag_ms": None if shadowing.aligned_frames == 0 else round(shadowing.lag_ms, 2),
                 "shadowing_lag_std_ms": None if shadowing.aligned_frames == 0 else round(shadowing.lag_std_ms, 2),
                 "shadowing_octave_shift_cents": shadowing.octave_shift_cents,
@@ -325,11 +329,13 @@ def run_smoke_test(args: argparse.Namespace) -> int:
     print(f"  Violin Voiced Coverage : {violin_curve.voiced_percent:6.2f}% ({int(violin_curve.voiced.sum())}/{violin_curve.voiced.size} frames)")
     print(
         f"  Vocal  Kampita         : {vocal_kampita.oscillation_rate_hz:.2f} Hz, "
-        f"p2p {vocal_kampita.peak_to_peak_cents:.1f}c (+/-{vocal_kampita.excursion_amplitude_cents:.1f}c)"
+        f"local {vocal_kampita.kampita_excursion_cents:.1f}c (+/-{vocal_kampita.excursion_amplitude_cents:.1f}c), "
+        f"span {vocal_kampita.phrase_span_cents:.1f}c"
     )
     print(
         f"  Violin Kampita         : {violin_kampita.oscillation_rate_hz:.2f} Hz, "
-        f"p2p {violin_kampita.peak_to_peak_cents:.1f}c (+/-{violin_kampita.excursion_amplitude_cents:.1f}c)"
+        f"local {violin_kampita.kampita_excursion_cents:.1f}c (+/-{violin_kampita.excursion_amplitude_cents:.1f}c), "
+        f"span {violin_kampita.phrase_span_cents:.1f}c"
     )
     if shadowing.aligned_frames > 0:
         print(

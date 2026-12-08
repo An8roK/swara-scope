@@ -1,13 +1,16 @@
-"""Tonic-locked harmonic comb attenuation for tanpura/shruti drone suppression.
+"""Stationary-floor STFT spectral subtraction & tonic-reinforced drone suppression.
 
-Suppresses the temporally stationary tanpura drone (mandra Sa, Sa, Pa, and their
-overtone series) while preserving temporally dynamic monophonic Violin/Flute
-contours via a stationarity-aware spectral Wiener comb mask.
+Suppresses the time-invariant tanpura and shruti-box drone bed across all
+frequency bins using a low temporal quantile (30th percentile) power estimate
+combined with a smooth Wiener-style soft spectral mask (floor ~0.02), while
+reinforcing attenuation at tonic (Sa) and fifth (Pa) harmonic bins where
+temporal variance is low. Dynamic moving Violin/Flute phrases are preserved.
 """
 
 from __future__ import annotations
 
 import numpy as np
+from scipy.ndimage import gaussian_filter
 from scipy.signal import butter, istft, sosfiltfilt, stft
 
 
@@ -15,30 +18,27 @@ def _build_tonic_comb_weights(
     freqs: np.ndarray,
     tonic_hz: float,
     *,
-    bandwidth_cents: float = 28.0,
-    max_freq_hz: float = 6500.0,
+    bandwidth_cents: float = 34.0,
+    max_freq_hz: float = 7000.0,
 ) -> np.ndarray:
     """Construct a smooth Gaussian comb mask centered on tanpura Sa & Pa harmonics."""
     weights = np.zeros_like(freqs, dtype=np.float64)
     if tonic_hz <= 0.0:
         return weights
 
-    # Tanpura open strings: lower Sa (0.5x), Sa (1x), Pa (1.5x), upper Sa (2x)
-    # Harmonics of 0.5*Sa cover {0.5, 1.0, 1.5, 2.0, 2.5, 3.0, ...}; we explicitly
-    # target integer multiples of Sa (1, 2, 3, ...) and Pa (1.5, 3.0, 4.5, ...) plus 0.5*Sa.
-    harmonic_centers: list[tuple[float, float]] = [(0.5 * tonic_hz, 0.85)]
+    # Mandra Sa (0.5x), Sa (1x, 2x, ...), and Pa (1.5x, 3x, 4.5x, ...)
+    harmonic_centers: list[tuple[float, float]] = [(0.5 * tonic_hz, 0.90)]
 
     k = 1
     while k * tonic_hz <= max_freq_hz:
-        # Higher harmonics attenuate slightly less aggressively so violin brilliance stays intact
-        decay = 1.0 if k <= 8 else max(0.55, 1.0 - 0.03 * (k - 8))
+        decay = 1.0 if k <= 10 else max(0.55, 1.0 - 0.03 * (k - 10))
         harmonic_centers.append((k * tonic_hz, decay))
         k += 1
 
     m = 1
     while m * 1.5 * tonic_hz <= max_freq_hz:
         f_pa = m * 1.5 * tonic_hz
-        decay = 0.90 if m <= 6 else max(0.50, 0.90 - 0.04 * (m - 6))
+        decay = 0.95 if m <= 8 else max(0.50, 0.95 - 0.04 * (m - 8))
         harmonic_centers.append((f_pa, decay))
         m += 1
 
@@ -46,7 +46,7 @@ def _build_tonic_comb_weights(
     for f_c, amp in harmonic_centers:
         if f_c <= 0.0 or f_c >= freqs[-1]:
             continue
-        sigma_hz = max(4.5, f_c * half_ratio)
+        sigma_hz = max(6.0, f_c * half_ratio)
         gauss = amp * np.exp(-0.5 * ((freqs - f_c) / sigma_hz) ** 2)
         weights = np.maximum(weights, gauss)
 
@@ -60,7 +60,9 @@ def _attenuate_channel(
     *,
     strength: float,
     over_subtraction: float,
-    min_gain: float,
+    tonic_boost: float,
+    spectral_floor: float,
+    quantile_pct: float,
     bandwidth_cents: float,
     highpass_hz: float,
 ) -> np.ndarray:
@@ -68,13 +70,14 @@ def _attenuate_channel(
     if x.size == 0 or float(np.max(np.abs(x))) < 1e-8:
         return x.astype(np.float32)
 
-    # Remove sub-tonic rumble / residual mridangam thump below highpass_hz
+    # Remove sub-tonic rumble / residual mridangam low-end thump below highpass_hz
     if highpass_hz > 0.0 and x.size > 64 and highpass_hz < 0.45 * sample_rate:
         sos = butter(4, highpass_hz, btype="highpass", fs=sample_rate, output="sos")
         x = sosfiltfilt(sos, x)
 
-    n_fft = 8192 if sample_rate >= 32000 else 4096
-    hop = n_fft // 8  # 1024 samples (~23 ms at 44.1 kHz)
+    # Use n_fft=4096, hop_length=512 at 44.1 kHz (~10.77 Hz bins, ~11.6 ms frames)
+    n_fft = 4096 if sample_rate >= 32000 else 2048
+    hop = n_fft // 8
     if x.size < n_fft:
         return x.astype(np.float32)
 
@@ -86,24 +89,45 @@ def _attenuate_channel(
         noverlap=n_fft - hop,
     )
     mag = np.abs(zxx)
+    power = mag * mag
     phase = np.angle(zxx)
 
+    # Estimate time-invariant broadband drone floor via 30th percentile across time.
+    # For cyclically plucked tanpura strings (Sa, Pa, mandra Sa, upper Sa), pluck
+    # crests fluctuate 6-8 dB above the 30th percentile trough; capture those
+    # harmonic pluck peaks using the 65th percentile strictly inside the tonic/fifth
+    # comb when the bin exhibits persistent drone presence.
+    drone_power_broad = np.percentile(power, quantile_pct, axis=1, keepdims=True)
+    drone_power_pluck = np.percentile(power, 65.0, axis=1, keepdims=True)
+
+    # Bin stationarity score [0, 1]: high where temporal variance is low (drone beds)
+    p_low = np.sqrt(drone_power_broad + 1e-18)
+    p_high = np.percentile(mag, 85.0, axis=1, keepdims=True) + 1e-12
+    stationarity = np.clip(p_low / p_high, 0.0, 1.0)
+
+    # Reinforce spectral subtraction specifically on tonic Sa & fifth Pa harmonics
+    # where temporal variance is low, while still subtracting full-band stationary
+    # shruti-box/tanpura partials everywhere else.
     comb_w = _build_tonic_comb_weights(
         freqs,
         tonic_hz,
         bandwidth_cents=bandwidth_cents,
     )[:, None]
+    drone_power = (1.0 - comb_w) * drone_power_broad + comb_w * np.maximum(
+        drone_power_broad,
+        drone_power_pluck * np.clip(stationarity / 0.25, 0.0, 1.0),
+    )
+    alpha = over_subtraction + tonic_boost * comb_w * (0.45 + 0.55 * stationarity)
 
-    # Estimate the stationary tanpura drone magnitude floor at every frequency bin
-    # using the 35th percentile over time (continuous drone floor vs intermittent violin).
-    drone_floor = np.percentile(mag, 35.0, axis=1, keepdims=True)
+    # Wiener-style soft power-domain spectral mask
+    eps = 1e-15
+    snr_residual = np.maximum(0.0, 1.0 - strength * (alpha * drone_power) / (power + eps))
+    raw_gain = np.maximum(spectral_floor, np.sqrt(snr_residual))
 
-    # Stationarity-aware Wiener spectral attenuation locked strictly to the tonic comb:
-    # - During violin rests, |X| ≈ drone_floor -> strong attenuation (down to min_gain)
-    # - When violin plays dynamically above the drone floor -> signal passes cleanly
-    eps = 1e-9
-    noise_ratio = np.minimum(1.0, (over_subtraction * drone_floor) / (mag + eps))
-    gain = np.maximum(min_gain, 1.0 - strength * comb_w * noise_ratio)
+    # Light time-frequency smoothing removes musical noise / metallic artifacts
+    # without blurring violin note onsets (sigma_f=0.75 bins, sigma_t=1.2 frames ~14 ms)
+    smooth_gain = gaussian_filter(raw_gain, sigma=(0.75, 1.2), mode="nearest")
+    gain = np.clip(smooth_gain, spectral_floor, 1.0)
 
     y_spec = (mag * gain) * np.exp(1j * phase)
     _, y = istft(
@@ -122,13 +146,15 @@ def attenuate_tanpura_drone(
     sample_rate: int,
     tonic_hz: float,
     *,
-    strength: float = 0.92,
-    over_subtraction: float = 1.65,
-    min_gain: float = 0.04,
-    bandwidth_cents: float = 28.0,
+    strength: float = 1.0,
+    over_subtraction: float = 2.2,
+    tonic_boost: float = 2.6,
+    spectral_floor: float = 0.02,
+    quantile_pct: float = 30.0,
+    bandwidth_cents: float = 34.0,
     highpass_hz: float = 65.0,
 ) -> np.ndarray:
-    """Attenuate the stationary tanpura/shruti drone locked to ``tonic_hz``.
+    """Suppress stationary tanpura/shruti-box drone via STFT spectral subtraction.
 
     Works on 1-D mono or 2-D stereo ``(n_samples, n_channels)`` float32 waveforms.
     """
@@ -140,7 +166,9 @@ def attenuate_tanpura_drone(
             tonic_hz,
             strength=strength,
             over_subtraction=over_subtraction,
-            min_gain=min_gain,
+            tonic_boost=tonic_boost,
+            spectral_floor=spectral_floor,
+            quantile_pct=quantile_pct,
             bandwidth_cents=bandwidth_cents,
             highpass_hz=highpass_hz,
         )
@@ -153,7 +181,9 @@ def attenuate_tanpura_drone(
             tonic_hz,
             strength=strength,
             over_subtraction=over_subtraction,
-            min_gain=min_gain,
+            tonic_boost=tonic_boost,
+            spectral_floor=spectral_floor,
+            quantile_pct=quantile_pct,
             bandwidth_cents=bandwidth_cents,
             highpass_hz=highpass_hz,
         )

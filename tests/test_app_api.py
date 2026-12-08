@@ -164,7 +164,9 @@ def test_phrase_metrics_endpoint(fixture_cache_and_client: tuple[Path, str, Test
     m = res.json()
 
     assert abs(m["vocal"]["kampita_rate_hz"] - 5.5) <= 0.2
-    assert m["vocal"]["peak_to_peak_cents"] > 140.0
+    assert m["vocal"]["kampita_excursion_cents"] > 140.0
+    assert m["vocal"]["peak_to_peak_cents"] == pytest.approx(m["vocal"]["kampita_excursion_cents"])
+    assert m["vocal"]["phrase_span_cents"] > 100.0
     assert m["vocal"]["anchor_cents"] is not None
     assert m["vocal"]["crest_cents"] > m["vocal"]["trough_cents"]
     assert len(m["vocal"]["phase_portrait"]) > 50

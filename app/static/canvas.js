@@ -3,44 +3,44 @@
  */
 
 const SWARA_12TET = [
-  { cents: 0, label: "S", anchor: true },
-  { cents: 100, label: "R1" },
-  { cents: 200, label: "R2" },
-  { cents: 300, label: "G2" },
-  { cents: 400, label: "G3" },
-  { cents: 500, label: "M1" },
-  { cents: 600, label: "M2" },
+  { cents: 0, label: "S", anchor: true, isSa: true },
+  { cents: 100, label: "R₁" },
+  { cents: 200, label: "R₂" },
+  { cents: 300, label: "G₂" },
+  { cents: 400, label: "G₃" },
+  { cents: 500, label: "M₁" },
+  { cents: 600, label: "M₂" },
   { cents: 700, label: "P", anchor: true },
-  { cents: 800, label: "D1" },
-  { cents: 900, label: "D2" },
-  { cents: 1000, label: "N2" },
-  { cents: 1100, label: "N3" },
+  { cents: 800, label: "D₁" },
+  { cents: 900, label: "D₂" },
+  { cents: 1000, label: "N₂" },
+  { cents: 1100, label: "N₃" },
 ];
 
 // Standard 22-Shruti Just Intonation offsets within an octave (cents)
 const SHRUTI_22_JI = [
-  { cents: 0, label: "S", swara12: 0, anchor: true },
-  { cents: 90.2, label: "R1⁻", swara12: 100 },
-  { cents: 111.7, label: "R1⁺", swara12: 100 },
-  { cents: 182.4, label: "R2⁻", swara12: 200 },
-  { cents: 203.9, label: "R2⁺", swara12: 200 },
-  { cents: 294.1, label: "G2⁻", swara12: 300 },
-  { cents: 315.6, label: "G2⁺", swara12: 300 },
-  { cents: 386.3, label: "G3⁻", swara12: 400 },
-  { cents: 407.8, label: "G3⁺", swara12: 400 },
-  { cents: 498.0, label: "M1⁻", swara12: 500 },
-  { cents: 519.6, label: "M1⁺", swara12: 500 },
-  { cents: 590.2, label: "M2⁻", swara12: 600 },
-  { cents: 611.7, label: "M2⁺", swara12: 600 },
+  { cents: 0, label: "S", swara12: 0, anchor: true, isSa: true },
+  { cents: 90.2, label: "R₁⁻", swara12: 100 },
+  { cents: 111.7, label: "R₁⁺", swara12: 100 },
+  { cents: 182.4, label: "R₂⁻", swara12: 200 },
+  { cents: 203.9, label: "R₂⁺", swara12: 200 },
+  { cents: 294.1, label: "G₂⁻", swara12: 300 },
+  { cents: 315.6, label: "G₂⁺", swara12: 300 },
+  { cents: 386.3, label: "G₃⁻", swara12: 400 },
+  { cents: 407.8, label: "G₃⁺", swara12: 400 },
+  { cents: 498.0, label: "M₁⁻", swara12: 500 },
+  { cents: 519.6, label: "M₁⁺", swara12: 500 },
+  { cents: 590.2, label: "M₂⁻", swara12: 600 },
+  { cents: 611.7, label: "M₂⁺", swara12: 600 },
   { cents: 702.0, label: "P", swara12: 700, anchor: true },
-  { cents: 792.2, label: "D1⁻", swara12: 800 },
-  { cents: 813.7, label: "D1⁺", swara12: 800 },
-  { cents: 884.4, label: "D2⁻", swara12: 900 },
-  { cents: 905.9, label: "D2⁺", swara12: 900 },
-  { cents: 996.1, label: "N2⁻", swara12: 1000 },
-  { cents: 1017.6, label: "N2⁺", swara12: 1000 },
-  { cents: 1088.3, label: "N3⁻", swara12: 1100 },
-  { cents: 1109.8, label: "N3⁺", swara12: 1100 },
+  { cents: 792.2, label: "D₁⁻", swara12: 800 },
+  { cents: 813.7, label: "D₁⁺", swara12: 800 },
+  { cents: 884.4, label: "D₂⁻", swara12: 900 },
+  { cents: 905.9, label: "D₂⁺", swara12: 900 },
+  { cents: 996.1, label: "N₂⁻", swara12: 1000 },
+  { cents: 1017.6, label: "N₂⁺", swara12: 1000 },
+  { cents: 1088.3, label: "N₃⁻", swara12: 1100 },
+  { cents: 1109.8, label: "N₃⁺", swara12: 1100 },
 ];
 
 const RAGA_PRESETS = {
@@ -53,9 +53,20 @@ const RAGA_PRESETS = {
   mayamalavagowla: new Set([0, 100, 400, 500, 700, 800, 1100]),
 };
 
+const TARA_LETTER_MAP = { S: "Ṡ", R: "Ṙ", G: "Ġ", M: "Ṁ", P: "Ṗ", D: "Ḋ", N: "Ṅ" };
+const MANDRA_LETTER_MAP = { S: "Ṣ", R: "Ṛ", G: "G̣", M: "Ṃ", P: "P̣", D: "Ḍ", N: "Ṇ" };
+
+// Max discontinuous jump & temporal gap before lifting the stroke
+const MAX_RIBBON_JUMP_CENTS = 220;
+const MAX_RIBBON_GAP_S = 0.022;
+
 function formatOctaveSwara(baseLabel, octaveIdx) {
-  if (octaveIdx > 0) return `${baseLabel}̇`;
-  if (octaveIdx < 0) return `${baseLabel}̣`;
+  const head = baseLabel[0];
+  const rest = baseLabel.slice(1);
+  if (octaveIdx >= 2) return `${TARA_LETTER_MAP[head] || head}̇${rest}`;
+  if (octaveIdx === 1) return `${TARA_LETTER_MAP[head] || `${head}̇`}${rest}`;
+  if (octaveIdx === -1) return `${MANDRA_LETTER_MAP[head] || `${head}̣`}${rest}`;
+  if (octaveIdx <= -2) return `-${baseLabel}`;
   return baseLabel;
 }
 
@@ -245,12 +256,47 @@ class SwaraCanvasView {
           cents: c,
           label: formatOctaveSwara(item.label, oct),
           anchor: Boolean(item.anchor),
+          isSa: Boolean(item.isSa),
+          octave: oct,
           inRaga,
           ragaActive: Boolean(ragaSet),
         });
       }
     }
     return rails;
+  }
+
+  _drawOctaveBands(ctx, left, width, showRegisterTags = true) {
+    const bands = [
+      { lo: -1200, hi: 0, fill: "rgba(15, 23, 42, 0.44)", tag: "MANDRA" },
+      { lo: 0, hi: 1200, fill: "rgba(13, 17, 25, 0.0)", tag: "MADHYA" },
+      { lo: 1200, hi: 2400, fill: "rgba(30, 41, 59, 0.24)", tag: "TARA" },
+    ];
+    const plotTop = this.padTop;
+    const plotBottom = this.padTop + this.plotHeight();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, plotTop, width, this.plotHeight());
+    ctx.clip();
+
+    for (const band of bands) {
+      const yTop = Math.max(plotTop, this.centsToY(band.hi));
+      const yBot = Math.min(plotBottom, this.centsToY(band.lo));
+      if (yBot <= yTop) continue;
+      if (band.fill !== "rgba(13, 17, 25, 0.0)") {
+        ctx.fillStyle = band.fill;
+        ctx.fillRect(left, yTop, width, yBot - yTop);
+      }
+      if (showRegisterTags && (yBot - yTop) > 28) {
+        ctx.fillStyle = "rgba(148, 163, 184, 0.16)";
+        ctx.font = '600 9.5px "JetBrains Mono", Consolas, monospace';
+        ctx.textAlign = "right";
+        ctx.textBaseline = "top";
+        ctx.fillText(band.tag, left + width - 8, yTop + 6);
+      }
+    }
+    ctx.restore();
   }
 
   render() {
@@ -263,9 +309,10 @@ class SwaraCanvasView {
     ctx.fillStyle = "#0B0E14";
     ctx.fillRect(0, 0, w, h);
 
-    // Plot area subtle vignette
+    // Plot area subtle vignette + alternating octave register shading
     ctx.fillStyle = "#0D1119";
     ctx.fillRect(this.padLeft, this.padTop, this.plotWidth(), this.plotHeight());
+    this._drawOctaveBands(ctx, this.padLeft, this.plotWidth(), true);
 
     this._drawTimeGrid(ctx);
     this._drawSwaraRails(ctx);
@@ -338,21 +385,25 @@ class SwaraCanvasView {
       const y = Math.round(this.centsToY(r.cents)) + 0.5;
       if (y < this.padTop || y > this.padTop + this.plotHeight()) continue;
 
-      if (r.ragaActive) {
+      if (r.isSa) {
+        // Bold tonic octave divider at every S (-1200c, 0c, 1200c, 2400c)
+        ctx.strokeStyle = "rgba(245, 176, 65, 0.52)";
+        ctx.lineWidth = 1.75;
+      } else if (r.ragaActive) {
         if (r.inRaga) {
           ctx.strokeStyle = r.anchor
-            ? "rgba(245, 176, 65, 0.42)"
+            ? "rgba(245, 176, 65, 0.36)"
             : "rgba(56, 189, 248, 0.28)";
-          ctx.lineWidth = r.anchor ? 1.4 : 1.0;
+          ctx.lineWidth = r.anchor ? 1.3 : 1.0;
         } else {
-          ctx.strokeStyle = "rgba(30, 41, 59, 0.24)";
+          ctx.strokeStyle = "rgba(30, 41, 59, 0.22)";
           ctx.lineWidth = 0.7;
         }
       } else {
         ctx.strokeStyle = r.anchor
           ? "rgba(148, 163, 184, 0.34)"
-          : "rgba(51, 65, 85, 0.36)";
-        ctx.lineWidth = r.anchor ? 1.25 : 0.8;
+          : "rgba(51, 65, 85, 0.34)";
+        ctx.lineWidth = r.anchor ? 1.2 : 0.8;
       }
 
       ctx.beginPath();
@@ -362,14 +413,20 @@ class SwaraCanvasView {
 
       // Label left Y-axis (skip crowded secondary 22-shruti labels when zoomed far out)
       if (!dense || r.anchor || (r.ragaActive && r.inRaga)) {
-        if (r.ragaActive && !r.inRaga) {
-          ctx.fillStyle = "rgba(100, 116, 139, 0.40)";
-        } else if (r.anchor) {
+        if (r.isSa) {
           ctx.fillStyle = "#F5B041";
-        } else if (r.ragaActive && r.inRaga) {
-          ctx.fillStyle = "#BAE6FD";
+          ctx.font = '700 11px "JetBrains Mono", Consolas, monospace';
         } else {
-          ctx.fillStyle = "#94A3B8";
+          ctx.font = '10.5px "JetBrains Mono", Consolas, monospace';
+          if (r.ragaActive && !r.inRaga) {
+            ctx.fillStyle = "rgba(100, 116, 139, 0.40)";
+          } else if (r.anchor) {
+            ctx.fillStyle = "#FCD34D";
+          } else if (r.ragaActive && r.inRaga) {
+            ctx.fillStyle = "#BAE6FD";
+          } else {
+            ctx.fillStyle = "#94A3B8";
+          }
         }
         ctx.fillText(r.label, this.padLeft - 7, y);
       }
@@ -438,8 +495,8 @@ class SwaraCanvasView {
       const c0 = cents[i - 1];
       const c1 = cents[i];
       if (c0 === null || c1 === null) continue;
-      // Break ribbon cleanly across octave jumps (> 350 cents in 10 ms)
-      if (Math.abs(c1 - c0) > 350) continue;
+      // Lift stroke cleanly across discontinuous jumps (> 220c) or unvoiced gaps (> 20 ms)
+      if (Math.abs(c1 - c0) > MAX_RIBBON_JUMP_CENTS || (t1 - t0) > MAX_RIBBON_GAP_S) continue;
 
       const x0 = this.timeToX(t0);
       const y0 = this.centsToY(c0);
@@ -743,19 +800,26 @@ class KdeFingerprintView {
     const plotW = Math.max(10, w - this.padLeft - this.padRight);
     const plotH = Math.max(10, h - this.padTop - this.padBottom);
 
+    // Matching subtle octave register shading aligned horizontally with SwaraCanvasView
+    this.swaraView._drawOctaveBands(ctx, this.padLeft, plotW, false);
+
     // Draw horizontally locked swara rails matching SwaraCanvasView pixel-for-pixel
     const rails = this.swaraView._buildVisibleRails();
     for (const r of rails) {
       const y = Math.round(this.swaraView.centsToY(r.cents)) + 0.5;
       if (y < this.padTop || y > this.padTop + plotH) continue;
-      if (r.ragaActive) {
+      if (r.isSa) {
+        ctx.strokeStyle = "rgba(245, 176, 65, 0.48)";
+        ctx.lineWidth = 1.65;
+      } else if (r.ragaActive) {
         ctx.strokeStyle = r.inRaga
-          ? (r.anchor ? "rgba(245, 176, 65, 0.36)" : "rgba(56, 189, 248, 0.24)")
+          ? (r.anchor ? "rgba(245, 176, 65, 0.34)" : "rgba(56, 189, 248, 0.24)")
           : "rgba(30, 41, 59, 0.22)";
+        ctx.lineWidth = r.anchor ? 1.2 : 0.8;
       } else {
         ctx.strokeStyle = r.anchor ? "rgba(148, 163, 184, 0.30)" : "rgba(51, 65, 85, 0.28)";
+        ctx.lineWidth = r.anchor ? 1.2 : 0.8;
       }
-      ctx.lineWidth = r.anchor ? 1.2 : 0.8;
       ctx.beginPath();
       ctx.moveTo(this.padLeft, y);
       ctx.lineTo(this.padLeft + plotW, y);

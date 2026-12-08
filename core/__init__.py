@@ -6,5 +6,5 @@ dual-voice continuous pitch contours, analyzing gamaka kinematics and shadowing
 lag, and persisting content-addressed analysis artifacts.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __brand__ = "SwaraScope"
