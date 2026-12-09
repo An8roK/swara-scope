@@ -107,13 +107,15 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.6.0" in res.text
+    assert "v0.6.1" in res.text
     assert "3060" not in res.text
     assert "ragaSearchInput" in res.text
     assert "ragaPickerMenu" in res.text
     assert "leadInstrumentSelect" in res.text
     assert "accompInstrumentSelect" in res.text
+    assert 'value="flute"' in res.text
     assert "clusterExplorerDrawer" in res.text
+    assert "data-cluster-features" in res.text
     assert "clusterScatterCanvas" in res.text
     assert "autoReattributeBtn" in res.text
     assert "flipVoiceBtn" in res.text
@@ -888,9 +890,70 @@ def test_bulk_label_endpoint_and_explore_api(tmp_path: Path) -> None:
     assert umap_data["n_spans"] >= 20
     assert len(umap_data["clusters"]) >= 1
 
-    # 3. Invalid method -> 400
+    # 2b. Explore via PCA + Ward with feature_space="pitch_only"
+    res_po = client.post(
+        "/api/clusters/explore",
+        json={"method": "pca_ward", "feature_space": "pitch_only", "n_clusters": 4},
+    )
+    assert res_po.status_code == 200
+    po_data = res_po.json()
+    json.dumps(po_data, allow_nan=False)
+    assert po_data["axis_info"]["feature_space"] == "pitch_only"
+    assert po_data["axis_info"]["n_features_used"] <= 19
+    for cl in po_data["clusters"]:
+        for dev in cl["top_deviations"]:
+            assert not dev["feature"].startswith("rms_")
+            assert not dev["feature"].startswith("envelope_damping")
+            assert dev["feature"] != "voiced_fraction"
+
+    # 3. Invalid method or feature_space -> 400
     bad_method = client.post("/api/clusters/explore", json={"method": "kmeans_invalid"})
     assert bad_method.status_code == 400
+    bad_fs = client.post("/api/clusters/explore", json={"method": "pca_ward", "feature_space": "bogus"})
+    assert bad_fs.status_code == 400
+
+    # 3b. Disk span cache created on first run, hydrated after clearing memory cache,
+    #     and invalidated cleanly when instruments override switches accompaniment to flute
+    from app import analysis as app_analysis
+
+    span_cache_file = cache_root / run_key / "spans_cache.json"
+    assert span_cache_file.is_file()
+    raw_cache_before = json.loads(span_cache_file.read_text(encoding="utf-8"))
+    sig_before = raw_cache_before["signature"]
+    assert len(raw_cache_before["spans"]) == pca_data["n_spans"]
+
+    # Clear in-memory caches and verify disk hydration returns identical spans without re-segmentation
+    app_analysis._CLIP_SPANS_CACHE.clear()
+    app_analysis._CLUSTER_EXPLORE_CACHE.clear()
+    hydrated = app_analysis._collect_clip_gamaka_spans(
+        cache_root,
+        run_key,
+        auto_reattribute=True,
+        voice_overrides_path=tmp_path / "voice_ov.jsonl",
+        instrument_overrides_path=tmp_path / "inst_ov.jsonl",
+    )
+    assert len(hydrated) == len(raw_cache_before["spans"])
+
+    # Update accompaniment instrument to "flute" (jugalbandi) -> 200 and disk cache invalidated
+    inst_res = client.post(
+        f"/api/clips/{run_key}/instruments",
+        json={"lead_instrument": "vocal", "accompaniment_instrument": "flute"},
+    )
+    assert inst_res.status_code == 200
+    assert inst_res.json()["track_roles"]["accompaniment_instrument"] == "flute"
+    assert inst_res.json()["track_roles"]["accompaniment_label"] == "Flute"
+    assert not span_cache_file.is_file()
+
+    # Re-running explore recreates spans_cache.json with a new signature reflecting flute
+    res_after_inst = client.post(
+        "/api/clusters/explore",
+        json={"method": "pca_ward", "feature_space": "pitch_only", "n_clusters": 4},
+    )
+    assert res_after_inst.status_code == 200
+    assert span_cache_file.is_file()
+    raw_cache_after = json.loads(span_cache_file.read_text(encoding="utf-8"))
+    assert raw_cache_after["signature"] != sig_before
+    assert any(sp["instrument"] == "flute" for sp in raw_cache_after["spans"])
 
     # 4. Bulk label bridge (non-duplicate append into isolated temp annotations file)
     sample_pts = pca_data["points"][:3]

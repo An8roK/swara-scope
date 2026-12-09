@@ -15,9 +15,11 @@ import numpy as np
 
 from core.gamaka_clusters import (
     ClusterExploreResult,
+    VALID_FEATURE_SPACES,
     cluster_spans_pca_ward,
     compute_exact_silhouette,
     prepare_span_feature_matrix,
+    resolve_feature_keys,
     summarize_clusters,
 )
 
@@ -72,6 +74,7 @@ def run_gamaka_clustering(
     spans: Sequence[dict[str, Any]],
     *,
     method: str = "umap_hdbscan",
+    feature_space: str = "all",
     min_cluster_size: int = 25,
     min_samples: int | None = 8,
     n_neighbors: int = 25,
@@ -84,15 +87,17 @@ def run_gamaka_clustering(
         raise ValueError(
             f"Unsupported clustering method '{method}'. Expected one of {sorted(VALID_CLUSTER_METHODS)}."
         )
+    fs_norm, _ = resolve_feature_keys(feature_space)
 
     if method_norm == "pca_ward":
         return cluster_spans_pca_ward(
             spans,
             n_clusters=int(n_clusters),
+            feature_space=fs_norm,
             requested_method="pca_ward",
         )
 
-    prepared = prepare_span_feature_matrix(spans)
+    prepared = prepare_span_feature_matrix(spans, feature_space=fs_norm)
     n_samples = len(prepared.spans)
     n_features = prepared.z_matrix.shape[1]
     if n_samples < 15:
@@ -109,6 +114,7 @@ def run_gamaka_clustering(
         return cluster_spans_pca_ward(
             spans,
             n_clusters=int(n_clusters),
+            feature_space=fs_norm,
             requested_method="umap_hdbscan",
         )
 
@@ -161,6 +167,8 @@ def run_gamaka_clustering(
 
     axis_info: dict[str, Any] = {
         "type": "umap",
+        "feature_space": prepared.feature_space,
+        "n_features_used": int(n_features),
         "x_label": "UMAP-1",
         "y_label": "UMAP-2",
         "cluster_embedding_dims": int(cluster_dims),

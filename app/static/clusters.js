@@ -216,6 +216,9 @@ class GamakaClusterExplorer {
     }
     if (this.axisInfoEl) {
       const ax = this.data.axis_info || {};
+      const fsTag = ax.feature_space === "pitch_only"
+        ? `Pitch-Only (${ax.n_features_used || 19}f)`
+        : `All (${ax.n_features_used || 25}f)`;
       if (ax.type === "pca" && ax.pc1_loadings && ax.pc2_loadings) {
         const fmtLoads = (obj) => {
           const p = (obj.positive || []).slice(0, 2).map((d) => `+${d.label}`).join(" ");
@@ -223,10 +226,10 @@ class GamakaClusterExplorer {
           return [p, n].filter(Boolean).join(" / ");
         };
         this.axisInfoEl.textContent =
-          `${ax.x_label}: ${fmtLoads(ax.pc1_loadings)}  |  ${ax.y_label}: ${fmtLoads(ax.pc2_loadings)}`;
+          `${fsTag} · ${ax.x_label}: ${fmtLoads(ax.pc1_loadings)}  |  ${ax.y_label}: ${fmtLoads(ax.pc2_loadings)}`;
       } else {
         this.axisInfoEl.textContent =
-          `Manifold: ${ax.cluster_embedding_dims || 8}D UMAP (nn=${ax.n_neighbors || 25}) → HDBSCAN (min_cs=${ax.min_cluster_size || 25})`;
+          `${fsTag} · ${ax.cluster_embedding_dims || 8}D UMAP (nn=${ax.n_neighbors || 25}) → HDBSCAN (min_cs=${ax.min_cluster_size || 25})`;
       }
     }
   }

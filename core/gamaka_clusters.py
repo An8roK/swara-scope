@@ -20,6 +20,27 @@ from scipy.spatial.distance import cdist, pdist
 
 from core.gamaka.features import SPAN_FEATURE_KEYS
 
+VALID_FEATURE_SPACES: frozenset[str] = frozenset({"all", "pitch_only"})
+
+PITCH_ONLY_FEATURE_KEYS: tuple[str, ...] = tuple(
+    k
+    for k in SPAN_FEATURE_KEYS
+    if not k.startswith("rms_")
+    and not k.startswith("envelope_damping")
+    and k != "voiced_fraction"
+)
+
+
+def resolve_feature_keys(feature_space: str = "all") -> tuple[str, tuple[str, ...]]:
+    """Validate ``feature_space`` and return ``(normalized_space, feature_keys)``."""
+    fs = str(feature_space).strip().lower()
+    if fs not in VALID_FEATURE_SPACES:
+        raise ValueError(
+            f"Unsupported feature_space '{feature_space}'. Expected one of {sorted(VALID_FEATURE_SPACES)}."
+        )
+    keys = SPAN_FEATURE_KEYS if fs == "all" else PITCH_ONLY_FEATURE_KEYS
+    return fs, keys
+
 REQUIRED_SPAN_FEATURES: tuple[str, ...] = (
     "duration_s",
     "local_excursion_cents",
@@ -77,8 +98,10 @@ class PreparedSpanMatrix:
 
     spans: tuple[dict[str, Any], ...]
     active_keys: tuple[str, ...]
-    raw_matrix: np.ndarray  # (N, len(SPAN_FEATURE_KEYS)) finite raw values
+    raw_matrix: np.ndarray  # (N, len(raw_keys)) finite raw values
     z_matrix: np.ndarray  # (N, len(active_keys)) standardized finite z-scores
+    raw_keys: tuple[str, ...] = SPAN_FEATURE_KEYS
+    feature_space: str = "all"
 
 
 @dataclass(frozen=True)
@@ -192,11 +215,14 @@ class ClusterExploreResult:
 def prepare_span_feature_matrix(
     spans: Sequence[dict[str, Any]],
     *,
-    feature_keys: tuple[str, ...] = SPAN_FEATURE_KEYS,
+    feature_space: str = "all",
+    feature_keys: tuple[str, ...] | None = None,
     min_duration_s: float = 0.08,
     mad_clip: float = 6.0,
 ) -> PreparedSpanMatrix:
     """Filter degenerate spans, impute medians, MAD-clip outliers, and standardize columns."""
+    fs_norm, resolved_keys = resolve_feature_keys(feature_space)
+    eff_keys = feature_keys if feature_keys is not None else resolved_keys
     kept: list[dict[str, Any]] = []
     raw_rows: list[list[float]] = []
 
@@ -234,7 +260,7 @@ def prepare_span_feature_matrix(
             continue
 
         row: list[float] = []
-        for k in feature_keys:
+        for k in eff_keys:
             v = feats.get(k)
             if v is None:
                 row.append(math.nan)
@@ -248,13 +274,15 @@ def prepare_span_feature_matrix(
         raw_rows.append(row)
 
     n_kept = len(kept)
-    n_feat = len(feature_keys)
+    n_feat = len(eff_keys)
     if n_kept == 0:
         return PreparedSpanMatrix(
             spans=(),
             active_keys=(),
             raw_matrix=np.empty((0, n_feat), dtype=np.float64),
             z_matrix=np.empty((0, 0), dtype=np.float64),
+            raw_keys=eff_keys,
+            feature_space=fs_norm,
         )
 
     raw_mat = np.asarray(raw_rows, dtype=np.float64)
@@ -295,7 +323,7 @@ def prepare_span_feature_matrix(
         active_indices.append(j)
         z_cols.append((col - mean_val) / std_val)
 
-    active_keys = tuple(feature_keys[j] for j in active_indices)
+    active_keys = tuple(eff_keys[j] for j in active_indices)
     z_mat = np.column_stack(z_cols) if z_cols else np.zeros((n_kept, 0), dtype=np.float64)
 
     return PreparedSpanMatrix(
@@ -303,6 +331,8 @@ def prepare_span_feature_matrix(
         active_keys=active_keys,
         raw_matrix=raw_mat,
         z_matrix=z_mat,
+        raw_keys=eff_keys,
+        feature_space=fs_norm,
     )
 
 
@@ -369,12 +399,13 @@ def summarize_clusters(
     effective_method: str,
     axis_info: dict[str, Any],
     silhouette_score: float | None,
-    feature_keys: tuple[str, ...] = SPAN_FEATURE_KEYS,
+    feature_keys: tuple[str, ...] | None = None,
 ) -> ClusterExploreResult:
     """Build physical cluster signatures, label/instrument mixes, medoid exemplars, and 2D points."""
     spans = prepared.spans
     n = len(spans)
-    key_to_raw_idx = {k: idx for idx, k in enumerate(feature_keys)}
+    raw_keys = feature_keys if feature_keys is not None else prepared.raw_keys
+    key_to_raw_idx = {k: idx for idx, k in enumerate(raw_keys)}
 
     dur_idx = key_to_raw_idx.get("duration_s", 0)
     exc_idx = key_to_raw_idx.get("local_excursion_cents", 2)
@@ -545,12 +576,13 @@ def cluster_spans_pca_ward(
     spans: Sequence[dict[str, Any]],
     *,
     n_clusters: int = 10,
+    feature_space: str = "all",
     variance_target: float = 0.85,
     max_cluster_pcs: int = 10,
     requested_method: str = "pca_ward",
 ) -> ClusterExploreResult:
     """Pure NumPy/SciPy exact SVD PCA + Ward hierarchical clustering over span features."""
-    prepared = prepare_span_feature_matrix(spans)
+    prepared = prepare_span_feature_matrix(spans, feature_space=feature_space)
     n_samples = len(prepared.spans)
     if n_samples < 4:
         raise ValueError(f"Need at least 4 valid gamaka spans for clustering, got {n_samples}.")
@@ -591,6 +623,8 @@ def cluster_spans_pca_ward(
     pc2_pct = round(100.0 * float(evr[1]), 1) if rank >= 2 else 0.0
     axis_info: dict[str, Any] = {
         "type": "pca",
+        "feature_space": prepared.feature_space,
+        "n_features_used": int(prepared.z_matrix.shape[1]),
         "x_label": f"PC1 ({pc1_pct:.1f}%)",
         "y_label": f"PC2 ({pc2_pct:.1f}%)",
         "cluster_pcs_used": int(d_pcs),

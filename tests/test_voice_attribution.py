@@ -11,6 +11,7 @@ from core.voice_attribution import (
     infer_track_roles_from_title,
     reattribute_violin_bleed,
     route_clip_instruments,
+    suppress_reverse_vocal_bleed,
 )
 
 SR = 22050
@@ -448,4 +449,117 @@ def test_infer_track_roles_from_title() -> None:
     assert r_vocal.lead_instrument == "vocal"
     assert r_vocal.accompaniment_instrument == "violin"
     assert r_vocal.inferred_from == "default"
+
+
+def test_suppresses_reverse_vocal_bleed_ghost_in_violin() -> None:
+    """Faint -18 dB ghost copy at matching pitch is masked; genuine -2 dB unison violin is preserved."""
+    duration_s = 6.0
+    n_samples = int(round(duration_s * SR))
+    hop_s = HOP_MS / 1000.0
+    n_frames = int(round(duration_s / hop_s))
+    times = np.arange(n_frames, dtype=np.float64) * hop_s
+
+    voc_audio = np.zeros(n_samples, dtype=np.float32)
+    vln_audio = np.zeros(n_samples, dtype=np.float32)
+    vocal_cents = np.full(n_frames, np.nan, dtype=np.float64)
+    violin_cents = np.full(n_frames, np.nan, dtype=np.float64)
+
+    # Phrase 1 (0.5s..2.0s): Vocal singing at 220 Hz with a faint -18 dB BS-Roformer ghost in violin_audio
+    s0, s1 = int(0.5 * SR), int(2.0 * SR)
+    p1 = _synth_harmonic_phrase(s1 - s0, SR, 220.0, mode="vocal_dark")
+    voc_audio[s0:s1] = p1
+    vln_audio[s0:s1] = (p1 * (10.0 ** (-18.0 / 20.0))).astype(np.float32)
+    m1 = (times >= 0.5) & (times <= 2.0)
+    c1 = 1200.0 * np.log2(220.0 / TONIC_HZ)
+    vocal_cents[m1] = c1
+    # Ghost contour tracks within +/-15c of vocal_cents
+    violin_cents[m1] = c1 + 10.0 * np.sin(2.0 * np.pi * 2.0 * times[m1])
+
+    # Phrase 2 (3.0s..4.5s): Genuine loud unison violin (-2 dB vs vocal) at 260 Hz
+    s2, s3 = int(3.0 * SR), int(4.5 * SR)
+    p2_voc = _synth_harmonic_phrase(s3 - s2, SR, 260.0, mode="vocal_dark")
+    p2_vln = _synth_harmonic_phrase(s3 - s2, SR, 260.0, mode="violin_bright")
+    # Calibrate RMS of p2_vln to be -2 dB relative to p2_voc
+    rms_voc = float(np.sqrt(np.mean(p2_voc.astype(np.float64) ** 2)))
+    rms_vln = float(np.sqrt(np.mean(p2_vln.astype(np.float64) ** 2)))
+    p2_vln = (p2_vln * (rms_voc / max(rms_vln, 1e-8)) * (10.0 ** (-2.0 / 20.0))).astype(np.float32)
+    voc_audio[s2:s3] = p2_voc
+    vln_audio[s2:s3] = p2_vln
+    m2 = (times >= 3.0) & (times <= 4.5)
+    c2 = 1200.0 * np.log2(260.0 / TONIC_HZ)
+    vocal_cents[m2] = c2
+    violin_cents[m2] = c2 + 8.0
+
+    cleaned_vln, n_suppressed, pct_removed = suppress_reverse_vocal_bleed(
+        vocal_cents,
+        violin_cents,
+        voc_audio,
+        vln_audio,
+        SR,
+        TONIC_HZ,
+        hop_ms=HOP_MS,
+    )
+
+    assert n_suppressed >= 130
+    assert pct_removed > 40.0
+
+    ghost_mid = (times >= 0.60) & (times <= 1.90)
+    unison_mid = (times >= 3.10) & (times <= 4.40)
+    assert np.all(np.isnan(cleaned_vln[ghost_mid]))
+    assert np.all(np.isfinite(cleaned_vln[unison_mid]))
+
+    # End-to-end check through route_clip_instruments reports reverse bleed stats cleanly
+    routed = route_clip_instruments(
+        vocal_cents,
+        violin_cents,
+        voc_audio,
+        vln_audio,
+        SR,
+        TONIC_HZ,
+        lead_instrument="vocal",
+        accompaniment_instrument="violin",
+        hop_ms=HOP_MS,
+    )
+    assert routed.report.reverse_bleed_frames_suppressed >= 130
+    assert routed.report.reverse_bleed_pct_removed > 40.0
+    assert routed.report.applied is True
+    assert np.all(np.isnan(routed.violin_cents[ghost_mid]))
+    assert np.all(np.isfinite(routed.violin_cents[unison_mid]))
+    json.dumps(routed.report.to_dict(), allow_nan=False)
+
+
+def test_infer_track_roles_vocal_flute_jugalbandi() -> None:
+    r_vf = infer_track_roles_from_title(
+        "Abhishek Raghuram and Shashank (Carnatic Vocal and Flute) MIT, Cambridge, MA, USA"
+    )
+    assert r_vf.lead_instrument == "vocal"
+    assert r_vf.accompaniment_instrument == "flute"
+    assert r_vf.lead_label == "Vocal"
+    assert r_vf.accompaniment_label == "Flute"
+    assert r_vf.inferred_from == "title"
+
+    r_vv = infer_track_roles_from_title("Carnatic Vocal and Veena Jugalbandi in Kalyani")
+    assert r_vv.lead_instrument == "vocal"
+    assert r_vv.accompaniment_instrument == "veena"
+    assert r_vv.accompaniment_label == "Veena"
+
+    # Routing vocal+flute uses vocal_flute_duet mode and never runs bright-violin reattribution
+    n_frames = 300
+    voc_c = np.full(n_frames, 300.0, dtype=np.float64)
+    vln_c = np.full(n_frames, 700.0, dtype=np.float64)
+    res = route_clip_instruments(
+        voc_c,
+        vln_c,
+        None,
+        None,
+        SR,
+        TONIC_HZ,
+        lead_instrument="vocal",
+        accompaniment_instrument="flute",
+        hop_ms=HOP_MS,
+    )
+    assert res.report.mode == "vocal_flute_duet"
+    assert res.report.phrases_reattributed == 0
+    json.dumps(res.report.to_dict(), allow_nan=False)
+
 

@@ -37,6 +37,9 @@ LEAD_INSTRUMENT_LABELS: dict[str, str] = {
 
 ACCOMPANIMENT_INSTRUMENT_LABELS: dict[str, str] = {
     "violin": "Violin",
+    "flute": "Flute",
+    "vocal": "Vocal",
+    "veena": "Veena",
     "none": "None",
 }
 
@@ -44,6 +47,7 @@ VALID_LEAD_INSTRUMENTS: frozenset[str] = frozenset(LEAD_INSTRUMENT_LABELS.keys()
 VALID_ACCOMPANIMENT_INSTRUMENTS: frozenset[str] = frozenset(ACCOMPANIMENT_INSTRUMENT_LABELS.keys())
 
 _RE_SOLO = re.compile(r"\bsolo\b", re.IGNORECASE)
+_RE_VOCAL = re.compile(r"\bvocal(?:s|ist)?\b", re.IGNORECASE)
 _RE_VIOLIN = re.compile(r"\bviolin\b", re.IGNORECASE)
 _RE_VIOLIN_SOLO = re.compile(r"\b(?:violin\s+solo|solo\s+violin)\b", re.IGNORECASE)
 _RE_CHITRAVINA = re.compile(r"\b(?:chitravina|chitraveena|gottuvadyam)\b", re.IGNORECASE)
@@ -106,15 +110,25 @@ def infer_track_roles_from_title(title: str | None) -> TrackRoles:
     if not text:
         return build_track_roles("vocal", "violin", inferred_from="default")
 
+    has_vocal = bool(_RE_VOCAL.search(text))
+    has_flute = bool(_RE_FLUTE.search(text))
+    has_veena = bool(_RE_VEENA.search(text))
+
+    # Explicit jugalbandi / paired vocal + instrument combinations take precedence
+    if has_vocal and has_flute:
+        return build_track_roles("vocal", "flute", inferred_from="title")
+    if has_vocal and has_veena:
+        return build_track_roles("vocal", "veena", inferred_from="title")
+
     has_solo = bool(_RE_SOLO.search(text))
     has_violin = bool(_RE_VIOLIN.search(text))
     default_accomp = "none" if (has_solo and not has_violin) else "violin"
 
     if _RE_CHITRAVINA.search(text):
         return build_track_roles("chitravina", default_accomp, inferred_from="title")
-    if _RE_VEENA.search(text):
+    if has_veena:
         return build_track_roles("veena", default_accomp, inferred_from="title")
-    if _RE_FLUTE.search(text):
+    if has_flute:
         return build_track_roles("flute", default_accomp, inferred_from="title")
     if _RE_NADASWARAM.search(text):
         return build_track_roles("nadaswaram", default_accomp, inferred_from="title")
@@ -205,6 +219,8 @@ class ReattributionReport:
     delta_decay_slope_db_per_s: float | None = None
     delta_crest_db: float | None = None
     delta_upper_harm_db: float | None = None
+    reverse_bleed_frames_suppressed: int = 0
+    reverse_bleed_pct_removed: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -224,6 +240,8 @@ class ReattributionReport:
             "delta_decay_slope_db_per_s": _safe_float(self.delta_decay_slope_db_per_s, 2),
             "delta_crest_db": _safe_float(self.delta_crest_db, 2),
             "delta_upper_harm_db": _safe_float(self.delta_upper_harm_db, 2),
+            "reverse_bleed_frames_suppressed": int(self.reverse_bleed_frames_suppressed),
+            "reverse_bleed_pct_removed": _safe_float(self.reverse_bleed_pct_removed, 2) or 0.0,
             "anchor_frames": int(self.anchor_frames),
             "phrases": [p.to_dict() for p in self.phrases],
         }
@@ -653,11 +671,13 @@ def reattribute_violin_bleed(
         else None
     )
 
-    # Guard against STFT sidelobe noise-floor ratios (-100 dB) or dark vocal register shifts:
-    # the violin cluster must carry genuine upper-partial energy and a brighter rolloff.
-    hm_gap_ok = (d_hm >= min_delta_hm_db) and (cand_hm_med > -45.0) and (d_ro > 0.0)
-    ro_gap_ok = (d_ro >= min_delta_rolloff_hz) and (cand_ro_med >= 1100.0)
-    vh_gap_ok = d_vh is not None and d_vh >= min_delta_vharm_db
+    # Guard against STFT sidelobe noise-floor ratios (-100 dB) and dark/warm vocal formants:
+    # a genuine bowed-violin cluster must carry spectral rolloff >= 1100 Hz (preventing
+    # high-kattai female vocals with ~600-800 Hz rolloff from falsely triggering).
+    cand_is_bright_enough = cand_ro_med >= 1100.0
+    hm_gap_ok = (d_hm >= min_delta_hm_db) and (cand_hm_med > -45.0) and (d_ro > 0.0) and cand_is_bright_enough
+    ro_gap_ok = (d_ro >= min_delta_rolloff_hz) and cand_is_bright_enough
+    vh_gap_ok = (d_vh is not None) and (d_vh >= min_delta_vharm_db) and cand_is_bright_enough
     physical_gap_ok = hm_gap_ok or ro_gap_ok or vh_gap_ok
     anchor_ok = True
     if anchor_vec_3d is not None:
@@ -1403,6 +1423,151 @@ def _route_flute_violin_duet(
     return VoiceAttributionResult(vocal_cents=voc_out, violin_cents=vln_out, report=report)
 
 
+def suppress_reverse_vocal_bleed(
+    vocal_cents: np.ndarray,
+    violin_cents: np.ndarray,
+    vocal_audio: np.ndarray | None,
+    violin_audio: np.ndarray | None,
+    sr: int,
+    tonic_hz: float,
+    *,
+    hop_ms: float = 10.0,
+    max_pitch_diff_cents: float = 55.0,
+    min_segment_ms: float = 60.0,
+    max_bridge_ms: float = 30.0,
+    max_harm_diff_db: float = -10.0,
+    edge_margin_ms: float = 80.0,
+    edge_rms_diff_db: float = -12.0,
+) -> tuple[np.ndarray, int, float]:
+    """Suppress faint vocal-bleed ghosts tracked in the accompaniment contour (``violin_cents``).
+
+    Masks contiguous co-voiced segments (``>= 60 ms``, bridging ``<= 30 ms`` dips) where
+    ``|violin_cents - vocal_cents| <= 55c`` AND narrowband harmonic energy (``k = 1..4`` at ``f0``)
+    in ``violin_audio`` is ``>= 10 dB`` weaker than in ``vocal_audio``. Genuine unison accompaniment
+    carries strong harmonic energy (typically ``> -6 dB``) and is preserved untouched.
+    """
+    voc_in = np.asarray(vocal_cents, dtype=np.float64).reshape(-1)
+    vln_in = np.asarray(violin_cents, dtype=np.float64).reshape(-1)
+    n = int(min(voc_in.size, vln_in.size))
+    vln_out = vln_in[:n].copy()
+
+    if n == 0 or sr <= 0 or tonic_hz <= 0.0:
+        return vln_out, 0, 0.0
+
+    vln_voiced_before = int(np.count_nonzero(np.isfinite(vln_out)))
+    if vln_voiced_before == 0:
+        return vln_out, 0, 0.0
+
+    voc_mono = _to_mono(vocal_audio)
+    vln_mono = _to_mono(violin_audio)
+    if voc_mono is None or vln_mono is None:
+        return vln_out, 0, 0.0
+    if float(np.max(np.abs(voc_mono))) <= 1e-7:
+        return vln_out, 0, 0.0
+
+    voc = voc_in[:n]
+    co_close = np.isfinite(voc) & np.isfinite(vln_out) & (np.abs(vln_out - voc) <= max_pitch_diff_cents)
+    close_idxs = np.flatnonzero(co_close)
+    if close_idxs.size == 0:
+        return vln_out, 0, 0.0
+
+    min_seg_frames = max(2, int(round(min_segment_ms / hop_ms)))
+    max_bridge_frames = max(0, int(round(max_bridge_ms / hop_ms)))
+
+    # Group co-voiced pitch-matched frames into contiguous segments bridging <= 30 ms dips
+    segments: list[tuple[int, int]] = []
+    seg_s = int(close_idxs[0])
+    prev_i = seg_s
+    for idx_val in close_idxs[1:]:
+        cur_i = int(idx_val)
+        if (cur_i - prev_i - 1) <= max_bridge_frames:
+            prev_i = cur_i
+        else:
+            if (prev_i + 1 - seg_s) >= min_seg_frames:
+                segments.append((seg_s, prev_i + 1))
+            seg_s = cur_i
+            prev_i = cur_i
+    if (prev_i + 1 - seg_s) >= min_seg_frames:
+        segments.append((seg_s, prev_i + 1))
+
+    if not segments:
+        return vln_out, 0, 0.0
+
+    freqs, mag_voc, _ = _compute_stft_mag(voc_mono, sr=sr, hop_ms=hop_ms)
+    _, mag_vln, _ = _compute_stft_mag(vln_mono, sr=sr, hop_ms=hop_ms)
+
+    n_f = freqs.size
+    df = float(freqs[1] - freqs[0]) if n_f >= 2 else 1.0
+    t_voc_max = mag_voc.shape[1] - 1
+    t_vln_max = mag_vln.shape[1] - 1
+    eps = 1e-12
+
+    masked_segments: list[tuple[int, int]] = []
+    suppress_mask = np.zeros(n, dtype=bool)
+
+    for s_i, e_i in segments:
+        rel_idx = np.flatnonzero(co_close[s_i:e_i])
+        if rel_idx.size < min_seg_frames:
+            continue
+        abs_idx = rel_idx + s_i
+        f0_vals = tonic_hz * np.power(2.0, voc[abs_idx] / 1200.0)
+        harm_diffs = np.empty(abs_idx.size, dtype=np.float64)
+
+        for m_i in range(abs_idx.size):
+            col_voc = int(min(max(0, abs_idx[m_i]), t_voc_max))
+            col_vln = int(min(max(0, abs_idx[m_i]), t_vln_max))
+            f0 = float(f0_vals[m_i])
+            e_voc = 0.0
+            e_vln = 0.0
+            for k in range(1, 5):
+                cb = int(round((k * f0) / df))
+                lo = max(0, cb - 1)
+                hi = min(n_f, cb + 2)
+                if lo >= hi:
+                    continue
+                vs = mag_voc[lo:hi, col_voc]
+                as_ = mag_vln[lo:hi, col_vln]
+                e_voc += float(np.dot(vs, vs))
+                e_vln += float(np.dot(as_, as_))
+            harm_diffs[m_i] = 10.0 * math.log10((e_vln + eps) / (e_voc + eps))
+
+        if float(np.median(harm_diffs)) <= max_harm_diff_db:
+            suppress_mask[abs_idx] = True
+            # Also clear any tiny bridged residual frames inside [s_i, e_i) matching pitch
+            inner_vln = np.isfinite(vln_out[s_i:e_i]) & ~suppress_mask[s_i:e_i]
+            if np.any(inner_vln):
+                med_p = float(np.median(voc[abs_idx]))
+                inner_abs = np.flatnonzero(inner_vln) + s_i
+                close_inner = np.abs(vln_out[inner_abs] - med_p) <= max_pitch_diff_cents
+                suppress_mask[inner_abs[close_inner]] = True
+            masked_segments.append((s_i, e_i))
+
+    if not masked_segments:
+        return vln_out, 0, 0.0
+
+    # Catch isolated residual-bleed edges immediately adjacent (<= 80 ms) to masked ghost segments
+    # when violin_audio RMS stays >= 12 dB below vocal_audio RMS at matching pitch.
+    edge_frames = max(1, int(round(edge_margin_ms / hop_ms)))
+    voc_rms_db = _frame_rms_db(voc_mono, n, sr=sr, hop_ms=hop_ms)
+    vln_rms_db = _frame_rms_db(vln_mono, n, sr=sr, hop_ms=hop_ms)
+    rms_weak = (vln_rms_db - voc_rms_db) <= edge_rms_diff_db
+
+    for s_i, e_i in masked_segments:
+        lo_edge = max(0, s_i - edge_frames)
+        hi_edge = min(n, e_i + edge_frames)
+        for j in range(lo_edge, s_i):
+            if co_close[j] and rms_weak[j]:
+                suppress_mask[j] = True
+        for j in range(e_i, hi_edge):
+            if co_close[j] and rms_weak[j]:
+                suppress_mask[j] = True
+
+    frames_suppressed = int(np.count_nonzero(suppress_mask & np.isfinite(vln_out)))
+    vln_out[suppress_mask] = np.nan
+    pct_removed = round(100.0 * frames_suppressed / float(vln_voiced_before), 2) if vln_voiced_before > 0 else 0.0
+    return vln_out, frames_suppressed, pct_removed
+
+
 def route_clip_instruments(
     vocal_cents: np.ndarray,
     violin_cents: np.ndarray,
@@ -1428,7 +1593,11 @@ def route_clip_instruments(
         return _route_solo_lead_promote(voc_out, vln_out, hop_ms=hop_ms)
 
     if roles.lead_instrument == "vocal":
-        return reattribute_violin_bleed(
+        vln_pct_orig = round(100.0 * float(np.mean(np.isfinite(vln_out))), 2) if n > 0 else 0.0
+        voc_pct_orig = round(100.0 * float(np.mean(np.isfinite(voc_out))), 2) if n > 0 else 0.0
+
+        # Stage A: Suppress reverse Vocal -> Accompaniment ghost bleed in the accompaniment contour
+        vln_cleaned, rev_frames, rev_pct = suppress_reverse_vocal_bleed(
             voc_out,
             vln_out,
             vocal_audio,
@@ -1436,6 +1605,67 @@ def route_clip_instruments(
             sr,
             tonic_hz,
             hop_ms=hop_ms,
+        )
+
+        # For Vocal + Flute / Vocal + Veena jugalbandis, do NOT run bright-violin re-attribution
+        if roles.accompaniment_instrument in {"flute", "veena"}:
+            mode_name = "vocal_flute_duet" if roles.accompaniment_instrument == "flute" else "vocal_veena_duet"
+            vln_pct_after = round(100.0 * float(np.mean(np.isfinite(vln_cleaned))), 2) if n > 0 else 0.0
+            rep = ReattributionReport(
+                mode=mode_name,
+                applied=rev_frames > 0,
+                phrases_evaluated=0,
+                phrases_reattributed=0,
+                vocal_voiced_pct_before=voc_pct_orig,
+                vocal_voiced_pct_after=voc_pct_orig,
+                violin_voiced_pct_before=vln_pct_orig,
+                violin_voiced_pct_after=vln_pct_after,
+                cluster_separation_z=None,
+                delta_high_mid_ratio_db=None,
+                delta_rolloff85_hz=None,
+                delta_centroid_hz=None,
+                delta_violin_harm_db=None,
+                reverse_bleed_frames_suppressed=rev_frames,
+                reverse_bleed_pct_removed=rev_pct,
+                anchor_frames=0,
+                phrases=(),
+            )
+            return VoiceAttributionResult(vocal_cents=voc_out, violin_cents=vln_cleaned, report=rep)
+
+        # Stage B (Vocal + Violin): Forward solo-violin bleed re-attribution on cleaned contours
+        fwd = reattribute_violin_bleed(
+            voc_out,
+            vln_cleaned,
+            vocal_audio,
+            violin_audio,
+            sr,
+            tonic_hz,
+            hop_ms=hop_ms,
+        )
+        r = fwd.report
+        merged_rep = ReattributionReport(
+            mode="vocal_violin_bleed",
+            applied=bool(r.applied or rev_frames > 0),
+            phrases_evaluated=r.phrases_evaluated,
+            phrases_reattributed=r.phrases_reattributed,
+            vocal_voiced_pct_before=r.vocal_voiced_pct_before,
+            vocal_voiced_pct_after=r.vocal_voiced_pct_after,
+            violin_voiced_pct_before=vln_pct_orig,
+            violin_voiced_pct_after=r.violin_voiced_pct_after,
+            cluster_separation_z=r.cluster_separation_z,
+            delta_high_mid_ratio_db=r.delta_high_mid_ratio_db,
+            delta_rolloff85_hz=r.delta_rolloff85_hz,
+            delta_centroid_hz=r.delta_centroid_hz,
+            delta_violin_harm_db=r.delta_violin_harm_db,
+            reverse_bleed_frames_suppressed=rev_frames,
+            reverse_bleed_pct_removed=rev_pct,
+            anchor_frames=r.anchor_frames,
+            phrases=r.phrases,
+        )
+        return VoiceAttributionResult(
+            vocal_cents=fwd.vocal_cents,
+            violin_cents=fwd.violin_cents,
+            report=merged_rep,
         )
 
     if roles.lead_instrument in {"veena", "chitravina", "mandolin"}:

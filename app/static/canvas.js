@@ -535,10 +535,10 @@ class SwaraCanvasView {
   _drawSwaraRails(ctx) {
     const rails = this._buildVisibleRails();
     const dense = this.railMode === "22shruti" && (this.yMax - this.yMin) > 1300;
-    ctx.font = '10.5px "JetBrains Mono", Consolas, monospace';
-    ctx.textAlign = "right";
-    ctx.textBaseline = "middle";
+    const minLabelGapPx = 13;
+    const labelCandidates = [];
 
+    // Pass 1: Render all horizontal reference rail lines and collect prioritized Y-axis labels
     for (const r of rails) {
       const y = Math.round(this.centsToY(r.cents)) + 0.5;
       if (y < this.padTop || y > this.padTop + this.plotHeight()) continue;
@@ -569,25 +569,53 @@ class SwaraCanvasView {
       ctx.lineTo(this.padLeft + this.plotWidth(), y);
       ctx.stroke();
 
-      // Label left Y-axis (skip crowded secondary 22-shruti labels when zoomed far out)
+      // Skip crowded secondary 22-shruti labels when zoomed far out
       if (!dense || r.anchor || (r.ragaActive && r.inRaga)) {
-        if (r.isSa) {
-          ctx.fillStyle = "#F5B041";
-          ctx.font = '700 11px "JetBrains Mono", Consolas, monospace';
-        } else {
-          ctx.font = '10.5px "JetBrains Mono", Consolas, monospace';
-          if (r.ragaActive && !r.inRaga) {
-            ctx.fillStyle = "rgba(100, 116, 139, 0.40)";
-          } else if (r.anchor) {
-            ctx.fillStyle = "#FCD34D";
-          } else if (r.ragaActive && r.inRaga) {
-            ctx.fillStyle = "#BAE6FD";
-          } else {
-            ctx.fillStyle = "#94A3B8";
-          }
-        }
-        ctx.fillText(r.label, this.padLeft - 7, y);
+        const mod1200 = ((r.cents % 1200) + 1200) % 1200;
+        const isPa = Math.abs(mod1200 - 700) < 15;
+        let priority = 4;
+        if (r.isSa) priority = 1;
+        else if (isPa) priority = 2;
+        else if (r.ragaActive && r.inRaga) priority = 3;
+        labelCandidates.push({ r, y, priority });
       }
+    }
+
+    // Pass 2: Draw prioritized Y-axis tick labels with >= 13 px vertical de-crowding
+    // Priority: 1) Tonic S across octaves, 2) P across octaves, 3) active raga swaras, 4) remaining chromatic
+    labelCandidates.sort((a, b) => a.priority - b.priority || a.r.cents - b.r.cents);
+    const drawnY = [];
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+
+    for (const item of labelCandidates) {
+      const { r, y } = item;
+      let overlaps = false;
+      for (let i = 0; i < drawnY.length; i++) {
+        if (Math.abs(y - drawnY[i]) < minLabelGapPx) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) continue;
+      drawnY.push(y);
+
+      if (r.isSa) {
+        ctx.fillStyle = "#F5B041";
+        ctx.font = '700 11px "JetBrains Mono", Consolas, monospace';
+      } else {
+        ctx.font = '10.5px "JetBrains Mono", Consolas, monospace';
+        if (r.ragaActive && !r.inRaga) {
+          ctx.fillStyle = "rgba(100, 116, 139, 0.40)";
+        } else if (r.anchor) {
+          ctx.fillStyle = "#FCD34D";
+        } else if (r.ragaActive && r.inRaga) {
+          ctx.fillStyle = "#BAE6FD";
+        } else {
+          ctx.fillStyle = "#94A3B8";
+        }
+      }
+      ctx.fillText(r.label, this.padLeft - 7, y);
     }
 
     // Subtle Y-axis title at top-left

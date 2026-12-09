@@ -123,11 +123,12 @@ class VoiceOverrideRequest(BaseModel):
 
 class InstrumentOverrideRequest(BaseModel):
     lead_instrument: str = Field(..., description="Lead instrument slug (vocal, veena, flute, violin, ...)")
-    accompaniment_instrument: str = Field(..., description="Accompaniment instrument slug (violin or none)")
+    accompaniment_instrument: str = Field(..., description="Accompaniment instrument slug (violin, flute, vocal, veena, or none)")
 
 
 class ClusterExploreRequest(BaseModel):
     method: str = Field(default="umap_hdbscan", description="'umap_hdbscan' or 'pca_ward'")
+    feature_space: str = Field(default="all", description="'all' (25 features) or 'pitch_only' (19 pitch kinematics)")
     clip_ids: list[str] | None = Field(default=None, description="Optional subset of clip IDs; None pools all cached clips")
     instruments: list[str] | None = Field(default=None, description="Optional instrument filter list")
     min_cluster_size: int = Field(default=25, description="HDBSCAN min_cluster_size (5..200)")
@@ -623,6 +624,7 @@ def create_api_router(
                 compute_cluster_explore_payload,
                 resolved_cache,
                 method=body.method,
+                feature_space=body.feature_space,
                 clip_ids=body.clip_ids,
                 instruments=body.instruments,
                 min_cluster_size=body.min_cluster_size,

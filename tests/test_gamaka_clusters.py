@@ -221,3 +221,43 @@ def test_umap_hdbscan_recovers_clusters_and_isolates_outliers() -> None:
     assert summ.clusters[-1].is_noise is True
     assert summ.clusters[-1].cluster_id == -1
     assert summ.clusters[-1].size == 10
+
+
+def test_pitch_only_feature_space_excludes_rms_and_envelope() -> None:
+    from core.gamaka_clusters import PITCH_ONLY_FEATURE_KEYS, prepare_span_feature_matrix
+
+    # Verify excluded keys are absent and pitch kinematic keys are retained
+    assert len(PITCH_ONLY_FEATURE_KEYS) == 19
+    for k in PITCH_ONLY_FEATURE_KEYS:
+        assert not k.startswith("rms_")
+        assert not k.startswith("envelope_damping")
+        assert k != "voiced_fraction"
+    assert "local_excursion_cents" in PITCH_ONLY_FEATURE_KEYS
+    assert "oscillation_rate_hz" in PITCH_ONLY_FEATURE_KEYS
+    assert "monotonic_path_ratio" in PITCH_ONLY_FEATURE_KEYS
+    assert "vel_abs_p90_cps" in PITCH_ONLY_FEATURE_KEYS
+
+    rng = np.random.default_rng(2026)
+    spans = [_make_synthetic_span(idx, ("nyasa", "kampita", "jaru")[idx // 30], rng)[0] for idx in range(90)]
+
+    prep = prepare_span_feature_matrix(spans, feature_space="pitch_only")
+    assert prep.feature_space == "pitch_only"
+    assert len(prep.active_keys) <= len(PITCH_ONLY_FEATURE_KEYS)
+    for k in prep.active_keys:
+        assert k in PITCH_ONLY_FEATURE_KEYS
+
+    res = cluster_spans_pca_ward(spans, n_clusters=3, feature_space="pitch_only")
+    payload = res.to_dict()
+    json.dumps(payload, allow_nan=False)
+
+    assert res.n_clusters == 3
+    assert res.axis_info["feature_space"] == "pitch_only"
+    assert res.axis_info["n_features_used"] == len(prep.active_keys)
+    # Confirm no excluded feature leaks into cluster top_deviations or PC loadings
+    for cl in res.clusters:
+        for dev in cl.top_deviations:
+            assert dev["feature"] in PITCH_ONLY_FEATURE_KEYS
+    for side in ("positive", "negative"):
+        for item in res.axis_info["pc1_loadings"][side]:
+            assert item["feature"] in PITCH_ONLY_FEATURE_KEYS
+

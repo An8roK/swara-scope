@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.6.0</span>
+          <span class="brand-badge">v0.6.1</span>
         </div>
       </div>
 
@@ -102,6 +102,9 @@
         <label class="field-label" for="accompInstrumentSelect">Accomp</label>
         <select id="accompInstrumentSelect" class="studio-select inst-select" aria-label="Accompaniment instrument">
           <option value="violin" selected>Violin</option>
+          <option value="flute">Flute</option>
+          <option value="vocal">Vocal</option>
+          <option value="veena">Veena</option>
           <option value="none">None (Solo)</option>
         </select>
       </div>
@@ -587,6 +590,10 @@
           <div class="mini-segmented" role="group" aria-label="Clustering method">
             <button class="mini-seg-btn active" type="button" data-cluster-method="umap_hdbscan">UMAP + HDBSCAN</button>
             <button class="mini-seg-btn" type="button" data-cluster-method="pca_ward">PCA + Ward</button>
+          </div>
+          <div class="mini-segmented" role="group" aria-label="Feature space selector" title="Switch between all 25 acoustic features and 19 instrument-invariant pitch kinematics">
+            <button class="mini-seg-btn active" type="button" data-cluster-features="all">All 25</button>
+            <button class="mini-seg-btn" type="button" data-cluster-features="pitch_only">Pitch-Only</button>
           </div>
           <div class="cluster-inst-chips" role="group" aria-label="Instrument filter">
             <button class="cl-inst-chip active" type="button" data-cluster-inst="all">All</button>

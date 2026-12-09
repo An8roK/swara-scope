@@ -7,8 +7,10 @@ selected-window gamaka microscope diagnostics using ``core/gamaka/``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from app.annotations import load_latest_annotations
 from app.instrument_overrides import load_instrument_override
 from app.ml.cluster_engine import VALID_CLUSTER_METHODS, run_gamaka_clustering
 from app.voice_overrides import load_voice_overrides
+from core.gamaka_clusters import VALID_FEATURE_SPACES
 from app.youtube_meta import (
     extract_youtube_video_id,
     is_placeholder_youtube_title,
@@ -54,6 +57,8 @@ from core.voice_attribution import (
 )
 
 PRACTICE_STEM_ORDER: tuple[str, ...] = ("mix", "vocal", "violin", "drone")
+_SPAN_SCHEMA_VERSION = "v0.6.1"
+_ATTRIBUTION_ALGO_VERSION = "v0.6.1"
 
 # Known reference concert titles for clean display in the Clip Drawer
 _KNOWN_YOUTUBE_TITLES: dict[str, str] = {
@@ -625,6 +630,11 @@ def invalidate_clip_caches(cache_dir: Path, clip_id: str) -> None:
         stale = [k for k in cache_dict if len(k) >= 2 and k[0] == resolved and k[1] == clip_id]
         for k in stale:
             cache_dict.pop(k, None)
+    disk_span_cache = cache_dir / clip_id / "spans_cache.json"
+    try:
+        disk_span_cache.unlink(missing_ok=True)
+    except OSError:
+        pass
     invalidate_cluster_cache(cache_dir)
 
 
@@ -680,6 +690,8 @@ def _empty_reattribution_report(
         "delta_decay_slope_db_per_s": None,
         "delta_crest_db": None,
         "delta_upper_harm_db": None,
+        "reverse_bleed_frames_suppressed": 0,
+        "reverse_bleed_pct_removed": 0.0,
         "anchor_frames": 0,
         "phrases": [],
     }
@@ -1646,6 +1658,67 @@ def compute_phrase_metrics_payload(
     }
 
 
+def _compute_span_cache_signature(
+    *,
+    parquet_mtime_ns: int,
+    tonic_hz: float,
+    raga: str,
+    track_roles: TrackRoles,
+    auto_reattribute: bool,
+    overrides_sig: tuple[tuple[str, float, float, str], ...],
+) -> str:
+    """Compute a deterministic SHA-256 signature for per-clip disk-cached gamaka spans."""
+    ov_hash = hashlib.sha256(
+        json.dumps(overrides_sig, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    sig_obj = {
+        "span_schema_version": _SPAN_SCHEMA_VERSION,
+        "attribution_algo_version": _ATTRIBUTION_ALGO_VERSION,
+        "parquet_mtime_ns": int(parquet_mtime_ns),
+        "tonic_hz": round(float(tonic_hz), 4),
+        "raga": str(raga),
+        "track_roles": [track_roles.lead_instrument, track_roles.accompaniment_instrument],
+        "auto_reattribute": bool(auto_reattribute),
+        "voice_overrides_hash": ov_hash,
+    }
+    return hashlib.sha256(
+        json.dumps(sig_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _read_disk_spans_cache(cache_path: Path, expected_signature: str) -> list[dict[str, Any]] | None:
+    if not cache_path.is_file():
+        return None
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("signature") != expected_signature:
+            return None
+        spans = raw.get("spans")
+        if isinstance(spans, list):
+            return spans
+    except Exception:
+        return None
+    return None
+
+
+def _write_disk_spans_cache(cache_path: Path, signature: str, spans: list[dict[str, Any]]) -> None:
+    payload = {
+        "signature": signature,
+        "span_schema_version": _SPAN_SCHEMA_VERSION,
+        "attribution_algo_version": _ATTRIBUTION_ALGO_VERSION,
+        "spans": spans,
+    }
+    tmp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _collect_clip_gamaka_spans(
     cache_dir: Path,
     clip_id: str,
@@ -1654,7 +1727,52 @@ def _collect_clip_gamaka_spans(
     voice_overrides_path: Path | None = None,
     instrument_overrides_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract (or fetch cached) 25-feature gamaka span records for one cached clip."""
+    """Extract (or hydrate from memory/disk cache) 25-feature gamaka span records for one cached clip."""
+    run_dir = cache_dir / clip_id
+    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    parquet_path = run_dir / "pitch_curves.parquet"
+    mtime_ns = parquet_path.stat().st_mtime_ns if parquet_path.is_file() else 0
+    base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
+    track_roles_obj = resolve_clip_track_roles(meta, clip_id, instrument_overrides_path)
+    eff_raga = resolve_clip_raga(meta, clip_id, None)
+    overrides = (
+        load_voice_overrides(voice_overrides_path, clip_id)
+        if voice_overrides_path is not None
+        else []
+    )
+    overrides_sig = _compute_overrides_signature(overrides)
+    roles_sig = (track_roles_obj.lead_instrument, track_roles_obj.accompaniment_instrument)
+
+    cache_key = (
+        str(cache_dir.resolve()),
+        clip_id,
+        mtime_ns,
+        eff_raga,
+        bool(auto_reattribute),
+        overrides_sig,
+        roles_sig,
+    )
+    cached = _CLIP_SPANS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    disk_sig = _compute_span_cache_signature(
+        parquet_mtime_ns=mtime_ns,
+        tonic_hz=base_tonic_hz,
+        raga=eff_raga,
+        track_roles=track_roles_obj,
+        auto_reattribute=auto_reattribute,
+        overrides_sig=overrides_sig,
+    )
+    disk_cache_path = run_dir / "spans_cache.json"
+    disk_spans = _read_disk_spans_cache(disk_cache_path, disk_sig)
+    if disk_spans is not None:
+        if len(_CLIP_SPANS_CACHE) >= _CLIP_SPANS_CACHE_MAX:
+            _CLIP_SPANS_CACHE.pop(next(iter(_CLIP_SPANS_CACHE)))
+        _CLIP_SPANS_CACHE[cache_key] = disk_spans
+        return disk_spans
+
+    # Cache miss: load contours, run attribution + segmentation + 25-feature extraction, persist atomically
     clip = load_attributed_clip_contours(
         cache_dir,
         clip_id,
@@ -1664,21 +1782,6 @@ def _collect_clip_gamaka_spans(
         instrument_overrides_path=instrument_overrides_path,
         need_kinematics=True,
     )
-    meta = clip["meta"]
-    eff_raga = resolve_clip_raga(meta, clip_id, None)
-    cache_key = (
-        str(cache_dir.resolve()),
-        clip_id,
-        clip["mtime_ns"],
-        eff_raga,
-        bool(auto_reattribute),
-        clip["overrides_sig"],
-        clip["roles_sig"],
-    )
-    cached = _CLIP_SPANS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
     df = clip["df"]
     times = clip["times"]
     n_frames = clip["n_frames"]
@@ -1753,6 +1856,7 @@ def _collect_clip_gamaka_spans(
             }
         )
 
+    _write_disk_spans_cache(disk_cache_path, disk_sig, records)
     if len(_CLIP_SPANS_CACHE) >= _CLIP_SPANS_CACHE_MAX:
         _CLIP_SPANS_CACHE.pop(next(iter(_CLIP_SPANS_CACHE)))
     _CLIP_SPANS_CACHE[cache_key] = records
@@ -1763,6 +1867,7 @@ def compute_cluster_explore_payload(
     cache_dir: Path,
     *,
     method: str = "umap_hdbscan",
+    feature_space: str = "all",
     clip_ids: list[str] | None = None,
     instruments: list[str] | None = None,
     min_cluster_size: int = 25,
@@ -1777,6 +1882,11 @@ def compute_cluster_explore_payload(
     if method_norm not in VALID_CLUSTER_METHODS:
         raise ValueError(
             f"Unsupported clustering method '{method}'. Expected one of {sorted(VALID_CLUSTER_METHODS)}."
+        )
+    fs_norm = str(feature_space).strip().lower()
+    if fs_norm not in VALID_FEATURE_SPACES:
+        raise ValueError(
+            f"Unsupported feature_space '{feature_space}'. Expected one of {sorted(VALID_FEATURE_SPACES)}."
         )
 
     eff_min_cs = max(5, min(200, int(min_cluster_size)))
@@ -1813,6 +1923,7 @@ def compute_cluster_explore_payload(
         _mtime(instrument_overrides_path),
         _mtime(annotations_path),
         method_norm,
+        fs_norm,
         inst_filter,
         eff_min_cs,
         eff_k,
@@ -1863,6 +1974,7 @@ def compute_cluster_explore_payload(
     res = run_gamaka_clustering(
         pooled_spans,
         method=method_norm,
+        feature_space=fs_norm,
         min_cluster_size=eff_min_cs,
         n_clusters=eff_k,
     )

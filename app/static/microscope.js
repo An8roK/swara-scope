@@ -462,6 +462,7 @@ class SwaraScopeWorkbench {
     this.practiceDrawerOpen = false;
     this.clusterDrawerOpen = false;
     this.clusterMethod = "umap_hdbscan";
+    this.clusterFeatureSpace = "all";
     this.clusterInstrumentFilter = "all";
     this.clusterMinSize = 25;
     this.clusterK = 10;
@@ -883,6 +884,14 @@ class SwaraScopeWorkbench {
         if (this.el.clusterKWrap) {
           this.el.clusterKWrap.classList.toggle("hidden", this.clusterMethod !== "pca_ward");
         }
+        this.runClusterExplore();
+      });
+    });
+    document.querySelectorAll("[data-cluster-features]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-cluster-features]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.clusterFeatureSpace = btn.dataset.clusterFeatures || "all";
         this.runClusterExplore();
       });
     });
@@ -1394,12 +1403,14 @@ class SwaraScopeWorkbench {
       this.el.clusterRunBtn.textContent = "Clustering…";
     }
     if (this.el.clusterStatsText) {
-      this.el.clusterStatsText.textContent = "Computing 25-feature corpus manifold…";
+      const fsDesc = this.clusterFeatureSpace === "pitch_only" ? "19-feature pitch-only" : "25-feature";
+      this.el.clusterStatsText.textContent = `Computing ${fsDesc} corpus manifold…`;
     }
 
     try {
       const body = {
         method: this.clusterMethod,
+        feature_space: this.clusterFeatureSpace,
         instruments: this.clusterInstrumentFilter === "all" ? null : [this.clusterInstrumentFilter],
         min_cluster_size: this.clusterMinSize,
         n_clusters: this.clusterK,
@@ -2758,26 +2769,45 @@ class SwaraScopeWorkbench {
     const leadLbl = this._voiceDisplayLabel("vocal");
     const accLbl = this._voiceDisplayLabel("violin");
 
+    const revFrames = (va && va.reverse_bleed_frames_suppressed) || 0;
+    const revPct = (va && va.reverse_bleed_pct_removed) || 0;
+
     if (this.el.autoReattributeBtn) {
       this.el.autoReattributeBtn.classList.toggle("active", this.autoReattribute);
       this.el.autoReattributeBtn.setAttribute("aria-pressed", String(this.autoReattribute));
       if (!this.autoReattribute) {
         this.el.autoReattributeBtn.title = "Auto-Route: off (showing raw separator stems)";
-      } else if (va && va.applied && va.phrases_reattributed > 0) {
-        const n = va.phrases_reattributed;
+      } else if (va && va.applied) {
+        const parts = [];
+        if (va.phrases_reattributed > 0) {
+          const n = va.phrases_reattributed;
+          parts.push(`${n} phrase${n === 1 ? "" : "s"} re-attributed`);
+        }
+        if (revFrames > 0) {
+          parts.push(`${revFrames} ghost frames suppressed (-${revPct.toFixed(1)}%)`);
+        }
         this.el.autoReattributeBtn.title =
-          `Auto-Route (${va.mode || "auto"}): ${n} phrase${n === 1 ? "" : "s"} re-attributed ` +
+          `Auto-Route (${va.mode || "auto"}): ${parts.join(" · ")} ` +
           `(${leadLbl} ${va.vocal_voiced_pct_before}% → ${va.vocal_voiced_pct_after}%, ` +
           `${accLbl} ${va.violin_voiced_pct_before}% → ${va.violin_voiced_pct_after}%)`;
       } else {
-        this.el.autoReattributeBtn.title = `Auto-Route (${(va && va.mode) || "auto"}): active (0 phrases re-attributed)`;
+        this.el.autoReattributeBtn.title = `Auto-Route (${(va && va.mode) || "auto"}): active (0 changes)`;
       }
     }
 
     if (this.el.bleedFixCountBadge) {
       const nMoved = this.autoReattribute && va && va.applied ? (va.phrases_reattributed || 0) : 0;
-      this.el.bleedFixCountBadge.textContent = String(nMoved);
-      this.el.bleedFixCountBadge.classList.toggle("hidden", nMoved <= 0);
+      const showRev = this.autoReattribute && va && va.applied && nMoved <= 0 && revFrames > 0;
+      if (nMoved > 0) {
+        this.el.bleedFixCountBadge.textContent = String(nMoved);
+        this.el.bleedFixCountBadge.classList.remove("hidden");
+      } else if (showRev) {
+        this.el.bleedFixCountBadge.textContent = `-${Math.max(1, Math.round(revPct))}%`;
+        this.el.bleedFixCountBadge.classList.remove("hidden");
+      } else {
+        this.el.bleedFixCountBadge.textContent = "0";
+        this.el.bleedFixCountBadge.classList.add("hidden");
+      }
     }
 
     if (this.el.resetFlipsBtn) {
