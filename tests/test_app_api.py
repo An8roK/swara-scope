@@ -92,6 +92,7 @@ def fixture_cache_and_client(tmp_path_factory: pytest.TempPathFactory) -> tuple[
     app = create_app(
         cache_dir=cache_root,
         model_dir=cache_root / "models",
+        ml_model_dir=cache_root / "ml_models",
         annotations_path=cache_root / "annotations.jsonl",
         voice_overrides_path=cache_root / "voice_overrides.jsonl",
         instrument_overrides_path=cache_root / "instrument_overrides.jsonl",
@@ -107,8 +108,11 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.6.1" in res.text
+    assert "v0.7.0" in res.text
     assert "3060" not in res.text
+    assert "classifierMlBtn" in res.text
+    assert "mlTrainBtn" in res.text
+    assert "mlUncertainQueueWrap" in res.text
     assert "ragaSearchInput" in res.text
     assert "ragaPickerMenu" in res.text
     assert "leadInstrumentSelect" in res.text
@@ -859,6 +863,7 @@ def test_bulk_label_endpoint_and_explore_api(tmp_path: Path) -> None:
     app = create_app(
         cache_dir=cache_root,
         model_dir=cache_root / "models",
+        ml_model_dir=tmp_path / "ml_models",
         annotations_path=ann_path,
         voice_overrides_path=tmp_path / "voice_ov.jsonl",
         instrument_overrides_path=tmp_path / "inst_ov.jsonl",
@@ -991,6 +996,73 @@ def test_bulk_label_endpoint_and_explore_api(tmp_path: Path) -> None:
         json={**bulk_body, "label": "not_a_real_gamaka"},
     )
     assert bad_lbl.status_code == 400
+
+    # 5. ML Challenger endpoints (untrained status -> insufficient train 400 -> bulk verify 24 spans -> train 200 -> ?classifier=ml)
+    st0 = client.get("/api/ml/status")
+    assert st0.status_code == 200
+    assert st0.json()["trained"] is False
+
+    bad_cls = client.get(f"/api/clips/{run_key}/analysis", params={"classifier": "invalid_lens"})
+    assert bad_cls.status_code == 400
+
+    # Only 3 annotations exist right now -> /api/ml/train returns actionable 400
+    tr_fail = client.post("/api/ml/train")
+    assert tr_fail.status_code == 400
+
+    # Bulk-verify 24 spans split cleanly across 2 classes (12 nyasa, 12 kampita) in isolated temp ann_path
+    all_pts = pca_data["points"]
+    assert len(all_pts) >= 24
+    half_n = 12
+    for lbl, slice_pts in (("nyasa", all_pts[:half_n]), ("kampita", all_pts[half_n : 2 * half_n])):
+        r_b = client.post(
+            "/api/clusters/bulk_label",
+            json={
+                "items": [
+                    {
+                        "clip_id": p["clip_id"],
+                        "voice": p["voice"],
+                        "t_start": p["t_start"],
+                        "t_end": p["t_end"],
+                        "predicted_primitive": p["heuristic_label"],
+                    }
+                    for p in slice_pts
+                ],
+                "label": lbl,
+                "source": "test_v070_ml",
+            },
+        )
+        assert r_b.status_code == 200
+
+    tr_ok = client.post("/api/ml/train")
+    assert tr_ok.status_code == 200
+    tr_data = tr_ok.json()
+    json.dumps(tr_data, allow_nan=False)
+    assert tr_data["n_train_spans"] >= 20
+    assert tr_data["n_classes"] >= 2
+    assert tr_data["verdict"] in {"challenger_wins", "tie_or_insufficient_diversity", "keep_rules_champion"}
+
+    st1 = client.get("/api/ml/status")
+    assert st1.status_code == 200
+    assert st1.json()["trained"] is True
+
+    # Opt-in ?classifier=ml attaches ml_label/ml_confidence/ml_top2 while preserving primitive_id
+    an_ml = client.get(f"/api/clips/{run_key}/analysis", params={"classifier": "ml"})
+    assert an_ml.status_code == 200
+    ml_payload = an_ml.json()
+    json.dumps(ml_payload, allow_nan=False)
+    assert ml_payload["classifier"] == "ml"
+    assert ml_payload["ml_active"] is True
+    ml_tagged = [ev for ev in ml_payload["gamaka_events"] if "ml_label" in ev]
+    assert len(ml_tagged) > 0
+    assert "primitive_id" in ml_tagged[0]
+    assert len(ml_tagged[0]["ml_top2"]) == 2
+
+    # Default (rules) does NOT attach ml_label
+    an_rules = client.get(f"/api/clips/{run_key}/analysis")
+    assert an_rules.status_code == 200
+    assert an_rules.json()["classifier"] == "rules"
+    assert an_rules.json()["ml_active"] is False
+    assert all("ml_label" not in ev for ev in an_rules.json()["gamaka_events"])
 
 
 def test_ragas_catalog_endpoint_and_nalinakanthi_profile(

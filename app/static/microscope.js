@@ -467,6 +467,8 @@ class SwaraScopeWorkbench {
     this.clusterMinSize = 25;
     this.clusterK = 10;
     this.clusterLoadedOnce = false;
+    this.classifierMode = "rules"; // "rules" (default champion) | "ml" (opt-in challenger)
+    this.mlStatus = null;
     this.practiceRecordMode = null; // "shadow" | "callresp" | null
     this._practiceAutoStopTimer = null;
     this._practiceTrace = [];
@@ -568,6 +570,17 @@ class SwaraScopeWorkbench {
       clusterDrawerToggleBtn: document.getElementById("clusterDrawerToggleBtn"),
       clusterDrawerChevron: document.getElementById("clusterDrawerChevron"),
       clusterDrawerCloseBtn: document.getElementById("clusterDrawerCloseBtn"),
+      clTabArchetypesBtn: document.getElementById("clTabArchetypesBtn"),
+      clTabMlBtn: document.getElementById("clTabMlBtn"),
+      clusterArchetypesPane: document.getElementById("clusterArchetypesPane"),
+      mlBenchmarkPane: document.getElementById("mlBenchmarkPane"),
+      mlTrainBtn: document.getElementById("mlTrainBtn"),
+      mlTrainStatus: document.getElementById("mlTrainStatus"),
+      mlScorecardWrap: document.getElementById("mlScorecardWrap"),
+      mlQueueCount: document.getElementById("mlQueueCount"),
+      mlUncertainQueueWrap: document.getElementById("mlUncertainQueueWrap"),
+      classifierRulesBtn: document.getElementById("classifierRulesBtn"),
+      classifierMlBtn: document.getElementById("classifierMlBtn"),
       clusterExplorerDrawer: document.getElementById("clusterExplorerDrawer"),
       clusterColorSelect: document.getElementById("clusterColorSelect"),
       clusterMinCsWrap: document.getElementById("clusterMinCsWrap"),
@@ -945,6 +958,47 @@ class SwaraScopeWorkbench {
       this.el.clBulkVerifyBtn.addEventListener("click", () => {
         if (this.clusterExplorer) this.clusterExplorer.submitBulkVerify();
       });
+    }
+
+    // Classifier Mode Toggle: Rules (Default Champion) vs ML Challenger (v0.7.0)
+    document.querySelectorAll("[data-classifier-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        const mode = btn.dataset.classifierMode || "rules";
+        if (mode === this.classifierMode) return;
+        this.classifierMode = mode;
+        document.querySelectorAll("[data-classifier-mode]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.classifierMode === mode);
+        });
+        if (this.activeClipId) {
+          this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
+        }
+      });
+    });
+
+    // Archetype Explorer Sidebar Tabs (Archetypes | ML Benchmark & Audit Queue)
+    document.querySelectorAll("[data-cl-sidebar-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.clSidebarTab || "archetypes";
+        document.querySelectorAll("[data-cl-sidebar-tab]").forEach((b) => {
+          const isAct = b.dataset.clSidebarTab === tab;
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-selected", String(isAct));
+        });
+        if (this.el.clusterArchetypesPane) {
+          this.el.clusterArchetypesPane.classList.toggle("hidden", tab !== "archetypes");
+        }
+        if (this.el.mlBenchmarkPane) {
+          this.el.mlBenchmarkPane.classList.toggle("hidden", tab !== "ml");
+        }
+        if (tab === "ml") {
+          this.refreshMlStatus();
+        }
+      });
+    });
+
+    if (this.el.mlTrainBtn) {
+      this.el.mlTrainBtn.addEventListener("click", () => this.runMlChallengerTrain());
     }
 
     if (this.el.practiceDrawerToggleBtn) {
@@ -1460,8 +1514,154 @@ class SwaraScopeWorkbench {
     await Promise.all([
       this.loadRagaCatalog(),
       this.refreshAnnotationSummary(),
+      this.refreshMlStatus(),
     ]);
     await this.refreshClips();
+  }
+
+  async refreshMlStatus() {
+    try {
+      const res = await fetch("/api/ml/status");
+      if (!res.ok) return;
+      const status = await res.json();
+      this.mlStatus = status;
+      this._renderMlStatusUi(status);
+    } catch (_) {
+      // Non-fatal on startup
+    }
+  }
+
+  async runMlChallengerTrain() {
+    if (this.el.mlTrainBtn) {
+      this.el.mlTrainBtn.disabled = true;
+      this.el.mlTrainBtn.textContent = "Training CV…";
+    }
+    if (this.el.mlTrainStatus) {
+      this.el.mlTrainStatus.textContent = "Running anti-leakage group CV…";
+    }
+    try {
+      const res = await fetch(`/api/ml/train?auto_reattribute=${encodeURIComponent(String(this.autoReattribute))}`, {
+        method: "POST",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const status = {
+        trained: true,
+        report: data,
+        uncertain_queue: data.uncertain_queue || [],
+      };
+      this.mlStatus = status;
+      this._renderMlStatusUi(status);
+      if (this.classifierMode === "ml" && this.activeClipId) {
+        await this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
+      }
+    } catch (err) {
+      if (this.el.mlTrainStatus) {
+        this.el.mlTrainStatus.textContent = `Train error: ${err.message || err}`;
+      }
+    } finally {
+      if (this.el.mlTrainBtn) {
+        this.el.mlTrainBtn.disabled = false;
+        this.el.mlTrainBtn.textContent = "Train / Refresh Challenger";
+      }
+    }
+  }
+
+  _renderMlStatusUi(status) {
+    const trained = Boolean(status && status.trained && status.report);
+    if (this.el.classifierMlBtn) {
+      this.el.classifierMlBtn.disabled = !trained;
+      this.el.classifierMlBtn.title = trained
+        ? "Overlay ML Challenger soft top-2 probabilities alongside Rules"
+        : "Train model first";
+      if (!trained && this.classifierMode === "ml") {
+        this.classifierMode = "rules";
+        if (this.el.classifierRulesBtn) this.el.classifierRulesBtn.classList.add("active");
+        this.el.classifierMlBtn.classList.remove("active");
+      }
+    }
+
+    if (!trained) {
+      if (this.el.mlTrainStatus) {
+        this.el.mlTrainStatus.textContent = "Untrained · Rules Champion active";
+      }
+      return;
+    }
+
+    const rep = status.report;
+    const champ = rep.champion || {};
+    const chall = rep.challenger || {};
+    const delta = Number(rep.delta_macro_f1 || 0);
+    const deltaSign = delta >= 0 ? "+" : "";
+
+    if (this.el.mlTrainStatus) {
+      this.el.mlTrainStatus.textContent = `${rep.backend} · ${rep.n_train_spans} spans · ${rep.n_video_groups} videos`;
+    }
+
+    if (this.el.mlScorecardWrap) {
+      const classes = rep.classes || [];
+      const rowsHtml = classes
+        .map((cls) => {
+          const rF1 = ((champ.per_class && champ.per_class[cls] && champ.per_class[cls].f1) || 0).toFixed(2);
+          const mF1 = ((chall.per_class && chall.per_class[cls] && chall.per_class[cls].f1) || 0).toFixed(2);
+          const sup = (chall.per_class && chall.per_class[cls] && chall.per_class[cls].support) || 0;
+          return `<tr><td>${cls}</td><td>${sup}</td><td>${rF1}</td><td>${mF1}</td></tr>`;
+        })
+        .join("");
+
+      const topFeats = (rep.feature_importances || [])
+        .slice(0, 5)
+        .map((f) => `${f.label} (${f.importance_mean.toFixed(3)})`)
+        .join(" · ");
+
+      const vLabels = {
+        challenger_wins: "Challenger Wins",
+        tie_or_insufficient_diversity: "Tie / Needs More Diversity",
+        keep_rules_champion: "Keep Rules Champion",
+      };
+      const vTxt = vLabels[rep.verdict] || rep.verdict;
+
+      this.el.mlScorecardWrap.innerHTML =
+        `<span class="ml-verdict-pill ${rep.verdict || ""}">${vTxt}</span>` +
+        `<div class="ml-score-row">` +
+          `<div class="ml-kpi"><span class="ml-kpi-k">Rules F1</span><span class="ml-kpi-v">${Number(champ.oof_macro_f1 || 0).toFixed(3)}</span></div>` +
+          `<div class="ml-kpi"><span class="ml-kpi-k">ML OOF F1</span><span class="ml-kpi-v">${Number(chall.oof_macro_f1 || 0).toFixed(3)}</span></div>` +
+          `<div class="ml-kpi"><span class="ml-kpi-k">Δ Macro-F1</span><span class="ml-kpi-v">${deltaSign}${delta.toFixed(3)}</span></div>` +
+        `</div>` +
+        `<div class="cl-meta-line">${rep.cv_strategy || ""} · Acc ${Number(champ.oof_accuracy || 0).toFixed(2)} → ${Number(chall.oof_accuracy || 0).toFixed(2)}</div>` +
+        `<table class="ml-mini-table"><thead><tr><th>Class</th><th>N</th><th>Rules</th><th>ML</th></tr></thead><tbody>${rowsHtml}</tbody></table>` +
+        (topFeats ? `<div class="cl-meta-line"><strong>Top Features:</strong> ${topFeats}</div>` : "");
+    }
+
+    const queue = status.uncertain_queue || [];
+    if (this.el.mlQueueCount) {
+      this.el.mlQueueCount.textContent = `${queue.length} spans`;
+    }
+    if (this.el.mlUncertainQueueWrap) {
+      if (!queue.length) {
+        this.el.mlUncertainQueueWrap.innerHTML = `<span class="pill-empty">No unverified spans remaining.</span>`;
+      } else {
+        this.el.mlUncertainQueueWrap.innerHTML = "";
+        for (const item of queue) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ml-queue-item";
+          const top2Txt = (item.top2_probs || [])
+            .map((t) => `${t.label} ${Math.round((t.prob || 0) * 100)}%`)
+            .join(" / ");
+          btn.innerHTML =
+            `<div class="ml-queue-top">` +
+              `<span>#${item.rank} · ${item.clip_label} (${item.t_start.toFixed(1)}–${item.t_end.toFixed(1)}s)</span>` +
+              `<span>H=${Number(item.entropy || 0).toFixed(2)}</span>` +
+            `</div>` +
+            `<div class="ml-queue-sub">${item.instrument} · Rules: ${item.heuristic_label} · ML: ${top2Txt}</div>`;
+          btn.addEventListener("click", () => {
+            this._auditionClusterPoint(item, true);
+          });
+          this.el.mlUncertainQueueWrap.appendChild(btn);
+        }
+      }
+    }
   }
 
   async loadRagaCatalog() {
@@ -1810,6 +2010,9 @@ class SwaraScopeWorkbench {
       if (tonicOverrideHz) params.set("tonic_hz", tonicOverrideHz.toFixed(4));
       if (ragaOverride) params.set("raga", ragaOverride);
       params.set("auto_reattribute", String(this.autoReattribute));
+      if (this.classifierMode && this.classifierMode !== "rules") {
+        params.set("classifier", this.classifierMode);
+      }
       const qs = params.toString() ? `?${params.toString()}` : "";
       const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}/analysis${qs}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2127,12 +2330,23 @@ class SwaraScopeWorkbench {
 
     const misritaBadge = ev.is_misrita ? `<span class="insp-misrita-badge">Misrita</span>` : "";
 
+    let mlBadge = "";
+    if (this.classifierMode === "ml" && Array.isArray(ev.ml_top2) && ev.ml_top2.length > 0) {
+      const topTxt = ev.ml_top2
+        .map((t) => `${t.label} ${Math.round((t.prob || 0) * 100)}%`)
+        .join(" · ");
+      const disagrees = ev.ml_label && ev.primitive_id && ev.ml_label !== ev.primitive_id;
+      const cls = disagrees ? "insp-ml-badge disagree" : "insp-ml-badge";
+      mlBadge = `<span class="${cls}" title="ML Challenger soft top-2 probabilities (Rules: ${ev.primitive_id})">ML: ${topTxt}</span>`;
+    }
+
     box.innerHTML =
       `<div class="insp-telemetry">` +
         `<span style="color:${voiceColor};font-weight:700">${voiceLabel}</span>` +
         `<span style="color:${mInfo.hex};font-weight:700">${lbls.unified || ev.primitive_id}</span>` +
         `<span style="color:#94A3B8">${physBits.join(" · ")}</span>` +
         sourceBadge +
+        mlBadge +
         misritaBadge +
       `</div>` +
       `<div class="insp-treatises">` +

@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.6.1</span>
+          <span class="brand-badge">v0.7.0</span>
         </div>
       </div>
 
@@ -410,6 +410,13 @@
               <div id="mixBarViolin" class="stacked-bar" title="Violin macro gamaka mix"></div>
               <span id="mixPctViolin" class="mix-pct-text">--</span>
             </div>
+            <div class="ml-lens-toggle" title="Switch gamaka inspector between Rules (Default) and opt-in ML Challenger soft probabilities">
+              <span class="tray-label">Model</span>
+              <div class="mini-segmented" role="group" aria-label="Gamaka classifier model">
+                <button id="classifierRulesBtn" class="mini-seg-btn active" type="button" data-classifier-mode="rules">Rules</button>
+                <button id="classifierMlBtn" class="mini-seg-btn" type="button" data-classifier-mode="ml" disabled title="Train model first">ML Challenger</button>
+              </div>
+            </div>
           </div>
 
           <div id="ornamentPillsRow" class="ornament-pills-row" aria-label="Detected ornament pills">
@@ -644,44 +651,72 @@
           </div>
         </div>
 
-        <!-- Right: Discovered Archetype Cards + Bulk-Verify Bridge -->
+        <!-- Right: Discovered Archetype Cards + ML Benchmark & Active-Learning Queue -->
         <div class="raga-card cluster-sidebar-card">
-          <div id="clusterBulkBar" class="cluster-bulk-bar hidden">
-            <div class="cl-bulk-row">
-              <strong id="clBulkTitle" class="cl-bulk-title">Cluster #0 · 0 core spans (prob ≥ 0.70)</strong>
-              <span id="clBulkFeedback" class="cl-bulk-feedback"></span>
+          <div class="cl-sidebar-tabs" role="tablist" aria-label="Explorer sidebar tabs">
+            <button id="clTabArchetypesBtn" class="cl-tab-btn active" type="button" data-cl-sidebar-tab="archetypes" role="tab" aria-selected="true">Archetypes</button>
+            <button id="clTabMlBtn" class="cl-tab-btn" type="button" data-cl-sidebar-tab="ml" role="tab" aria-selected="false">ML Benchmark &amp; Audit Queue</button>
+          </div>
+
+          <div id="clusterArchetypesPane" class="cl-tab-pane">
+            <div id="clusterBulkBar" class="cluster-bulk-bar hidden">
+              <div class="cl-bulk-row">
+                <strong id="clBulkTitle" class="cl-bulk-title">Cluster #0 · 0 core spans (prob ≥ 0.70)</strong>
+                <span id="clBulkFeedback" class="cl-bulk-feedback"></span>
+              </div>
+              <div class="cl-bulk-row">
+                <label class="cl-ctrl-label" for="clBulkLabelSelect">Verify Core as</label>
+                <select id="clBulkLabelSelect" class="studio-select cl-mini-select">
+                  <option value="nyasa">Nyasa / Hold</option>
+                  <option value="kampita" selected>Kampita</option>
+                  <option value="andolita">Andolita</option>
+                  <option value="tiripa">Tiripa</option>
+                  <option value="plavita">Plavita</option>
+                  <option value="lina">Lina</option>
+                  <option value="etrajaru">Etrajāru</option>
+                  <option value="irakkajaru">Irakkajāru</option>
+                  <option value="dhalu">Dhalu</option>
+                  <option value="nokku">Nokku</option>
+                  <option value="orikkai">Orikkai</option>
+                  <option value="odukkal">Odukkal</option>
+                  <option value="namita">Namita</option>
+                  <option value="ravai_khandippu">Ravai / Khandippu</option>
+                  <option value="sphurita">Sphurita</option>
+                  <option value="tripuccha">Tripuccha</option>
+                  <option value="ahata">Ahata</option>
+                  <option value="pratyahata">Pratyahata</option>
+                  <option value="vali_kurula">Vali / Kurula</option>
+                  <option value="murchana">Murchana</option>
+                  <option value="multi_swara">Multi-Swara Phrase</option>
+                  <option value="not_an_ornament">Not an Ornament</option>
+                </select>
+                <button id="clBulkVerifyBtn" class="anno-btn confirm" type="button">Bulk Verify (0)</button>
+              </div>
             </div>
-            <div class="cl-bulk-row">
-              <label class="cl-ctrl-label" for="clBulkLabelSelect">Verify Core as</label>
-              <select id="clBulkLabelSelect" class="studio-select cl-mini-select">
-                <option value="nyasa">Nyasa / Hold</option>
-                <option value="kampita" selected>Kampita</option>
-                <option value="andolita">Andolita</option>
-                <option value="tiripa">Tiripa</option>
-                <option value="plavita">Plavita</option>
-                <option value="lina">Lina</option>
-                <option value="etrajaru">Etrajāru</option>
-                <option value="irakkajaru">Irakkajāru</option>
-                <option value="dhalu">Dhalu</option>
-                <option value="nokku">Nokku</option>
-                <option value="orikkai">Orikkai</option>
-                <option value="odukkal">Odukkal</option>
-                <option value="namita">Namita</option>
-                <option value="ravai_khandippu">Ravai / Khandippu</option>
-                <option value="sphurita">Sphurita</option>
-                <option value="tripuccha">Tripuccha</option>
-                <option value="ahata">Ahata</option>
-                <option value="pratyahata">Pratyahata</option>
-                <option value="vali_kurula">Vali / Kurula</option>
-                <option value="murchana">Murchana</option>
-                <option value="multi_swara">Multi-Swara Phrase</option>
-                <option value="not_an_ornament">Not an Ornament</option>
-              </select>
-              <button id="clBulkVerifyBtn" class="anno-btn confirm" type="button">Bulk Verify (0)</button>
+            <div id="clusterCardsWrap" class="cluster-cards-wrap">
+              <span class="pill-empty">Click Run / Refresh to discover gamaka archetypes across cached clips</span>
             </div>
           </div>
-          <div id="clusterCardsWrap" class="cluster-cards-wrap">
-            <span class="pill-empty">Click Run / Refresh to discover gamaka archetypes across cached clips</span>
+
+          <div id="mlBenchmarkPane" class="cl-tab-pane ml-bench-pane hidden">
+            <div class="ml-bench-controls">
+              <button id="mlTrainBtn" class="primary-btn cl-run-btn" type="button" title="Run anti-leakage group CV training comparing Rules Champion vs ML Challenger">
+                Train / Refresh Challenger
+              </button>
+              <span id="mlTrainStatus" class="cl-meta-line">Checking model status…</span>
+            </div>
+            <div id="mlScorecardWrap" class="ml-scorecard-wrap">
+              <span class="pill-empty">No ML Challenger trained yet. Click Train / Refresh Challenger to benchmark against v0.2.1 Rules.</span>
+            </div>
+            <div class="ml-queue-section">
+              <div class="ml-queue-head">
+                <span class="metric-label">Next-to-Audit Queue (Top 25 Uncertain)</span>
+                <span id="mlQueueCount" class="cl-size">0 spans</span>
+              </div>
+              <div id="mlUncertainQueueWrap" class="ml-queue-list">
+                <span class="pill-empty">Train Challenger to generate prioritized high-entropy spans.</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>

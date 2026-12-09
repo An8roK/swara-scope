@@ -31,11 +31,13 @@ from app.analysis import (
     compute_practice_eval_payload,
     compute_raga_profile_payload,
     compute_span_features_for_clip,
+    get_gamaka_ml_status_payload,
     invalidate_clip_caches,
     invalidate_cluster_cache,
     list_cached_clips,
     load_attributed_clip_contours,
     resolve_stem_file,
+    train_gamaka_challenger_payload,
 )
 from app.annotations import (
     append_annotation,
@@ -272,11 +274,17 @@ def create_api_router(
     annotations_path: Path | None = None,
     voice_overrides_path: Path | None = None,
     instrument_overrides_path: Path | None = None,
+    ml_model_dir: Path | None = None,
 ) -> APIRouter:
     """Create the FastAPI router bound to ``cache_dir``, ``model_dir``, and JSONL stores."""
     router = APIRouter(prefix="/api", tags=["swarascope"])
     resolved_cache = cache_dir.resolve()
     resolved_models = model_dir.resolve()
+    resolved_ml_models = (
+        ml_model_dir.resolve()
+        if ml_model_dir is not None
+        else (Path(__file__).resolve().parents[1] / "data" / "models")
+    )
     resolved_annotations = (
         annotations_path.resolve()
         if annotations_path is not None
@@ -352,6 +360,7 @@ def create_api_router(
         raga: str | None = Query(default=None),
         max_points: int | None = Query(default=None, ge=100, le=50000),
         auto_reattribute: bool = Query(default=True),
+        classifier: str = Query(default="rules"),
     ) -> dict[str, Any]:
         _validate_clip_id(clip_id, resolved_cache)
         try:
@@ -362,9 +371,13 @@ def create_api_router(
                 raga=raga,
                 max_points=max_points,
                 auto_reattribute=auto_reattribute,
+                classifier=classifier,
+                ml_model_dir=resolved_ml_models,
                 voice_overrides_path=resolved_voice_overrides,
                 instrument_overrides_path=resolved_instrument_overrides,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to load clip analysis: {exc}") from exc
 
@@ -613,6 +626,27 @@ def create_api_router(
         invalidate_cluster_cache(resolved_cache)
         summary = summarize_annotations(resolved_annotations)
         return {"annotation": record, "summary": summary}
+
+    @router.get("/ml/status")
+    async def get_ml_status() -> dict[str, Any]:
+        return get_gamaka_ml_status_payload(resolved_ml_models)
+
+    @router.post("/ml/train")
+    async def post_ml_train(auto_reattribute: bool = Query(default=True)) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                train_gamaka_challenger_payload,
+                resolved_cache,
+                annotations_path=resolved_annotations,
+                ml_model_dir=resolved_ml_models,
+                auto_reattribute=auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to train ML challenger: {exc}") from exc
 
     @router.post("/clusters/explore")
     async def post_clusters_explore(body: ClusterExploreRequest) -> dict[str, Any]:

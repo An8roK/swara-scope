@@ -23,6 +23,12 @@ from scipy.ndimage import gaussian_filter1d
 from app.annotations import load_latest_annotations
 from app.instrument_overrides import load_instrument_override
 from app.ml.cluster_engine import VALID_CLUSTER_METHODS, run_gamaka_clustering
+from app.ml.gamaka_classifier import (
+    load_challenger_artifact,
+    load_ml_status,
+    predict_clip_spans,
+    train_and_evaluate_challenger,
+)
 from app.voice_overrides import load_voice_overrides
 from core.gamaka_clusters import VALID_FEATURE_SPACES
 from app.youtube_meta import (
@@ -57,7 +63,8 @@ from core.voice_attribution import (
 )
 
 PRACTICE_STEM_ORDER: tuple[str, ...] = ("mix", "vocal", "violin", "drone")
-_SPAN_SCHEMA_VERSION = "v0.6.1"
+VALID_CLASSIFIER_MODES: frozenset[str] = frozenset({"rules", "ml"})
+_SPAN_SCHEMA_VERSION = "v0.7.0"
 _ATTRIBUTION_ALGO_VERSION = "v0.6.1"
 
 # Known reference concert titles for clean display in the Clip Drawer
@@ -1313,6 +1320,24 @@ def compute_practice_eval_payload(
     }
 
 
+def _extract_span_boundary_cents(
+    times: np.ndarray,
+    cents: np.ndarray,
+    voiced: np.ndarray,
+    start_s: float,
+    end_s: float,
+) -> tuple[float | None, float | None]:
+    """Return median first-3 / last-3 voiced cent values inside ``[start_s, end_s]``."""
+    in_span = (times >= float(start_s)) & (times <= float(end_s)) & voiced & np.isfinite(cents)
+    vals = cents[in_span]
+    if vals.size == 0:
+        return None, None
+    k = min(3, int(vals.size))
+    sc = float(np.median(vals[:k]))
+    ec = float(np.median(vals[-k:]))
+    return (round(sc, 2) if math.isfinite(sc) else None, round(ec, 2) if math.isfinite(ec) else None)
+
+
 def build_clip_analysis_payload(
     cache_dir: Path,
     clip_id: str,
@@ -1321,10 +1346,17 @@ def build_clip_analysis_payload(
     raga: str | None = None,
     max_points: int | None = None,
     auto_reattribute: bool = True,
+    classifier: str = "rules",
+    ml_model_dir: Path | None = None,
     voice_overrides_path: Path | None = None,
     instrument_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build full clip analysis payload for the Swara-Canvas & Intonation Fingerprint."""
+    cls_mode = str(classifier or "rules").strip().lower()
+    if cls_mode not in VALID_CLASSIFIER_MODES:
+        raise ValueError(
+            f"Unsupported classifier '{classifier}'. Expected one of {sorted(VALID_CLASSIFIER_MODES)}."
+        )
     clip = load_attributed_clip_contours(
         cache_dir,
         clip_id,
@@ -1381,6 +1413,49 @@ def build_clip_analysis_payload(
         key=lambda e: (e["start_s"], e["voice"]),
     )
 
+    # Optional opt-in ML Challenger soft-probability overlay (never replaces heuristic fields)
+    ml_active = False
+    if cls_mode == "ml" and ml_model_dir is not None:
+        artifact = load_challenger_artifact(ml_model_dir)
+        if artifact is not None:
+            voice_arrays = {
+                "vocal": (vocal_cents, vocal_vel, vocal_voiced, vocal_rms),
+                "violin": (violin_cents, violin_vel, violin_voiced, violin_rms),
+            }
+            ml_span_recs: list[dict[str, Any]] = []
+            ml_event_indices: list[int] = []
+            for ev_idx, ev_dict in enumerate(merged_events):
+                if int(ev_dict.get("macro_state", 0)) in (int(MacroState.UNVOICED), int(MacroState.TRANSITION)):
+                    continue
+                s0 = float(ev_dict.get("start_s", 0.0))
+                s1 = float(ev_dict.get("end_s", 0.0))
+                if (s1 - s0) < 0.08:
+                    continue
+                v_key = "violin" if ev_dict.get("voice") == "violin" else "vocal"
+                c_arr, vel_arr, v_arr, r_arr = voice_arrays[v_key]
+                feats = extract_span_features(times, c_arr, vel_arr, v_arr, r_arr, s0, s1, raga=eff_raga)
+                sc, ec = _extract_span_boundary_cents(times, c_arr, v_arr, s0, s1)
+                ml_span_recs.append(
+                    {
+                        "clip_id": clip_id,
+                        "voice": v_key,
+                        "t_start": s0,
+                        "t_end": s1,
+                        "start_cents": sc,
+                        "end_cents": ec,
+                        "features": feats,
+                    }
+                )
+                ml_event_indices.append(ev_idx)
+
+            ml_preds = predict_clip_spans(ml_span_recs, artifact)
+            for rec_i, pred_obj in ml_preds.items():
+                ev_target = merged_events[ml_event_indices[rec_i]]
+                ev_target["ml_label"] = pred_obj["ml_label"]
+                ev_target["ml_confidence"] = pred_obj["ml_confidence"]
+                ev_target["ml_top2"] = pred_obj["ml_top2"]
+            ml_active = True
+
     # Full-clip KDE curves (multi-octave + periodic 1-octave folded) at full 10 ms resolution
     vocal_kde = compute_kde_curve(vocal_cents, vocal_voiced)
     violin_kde = compute_kde_curve(violin_cents, violin_voiced)
@@ -1410,6 +1485,8 @@ def build_clip_analysis_payload(
         "dt_s": round(dt_s * stride, 5),
         "frames": int(times[sl].shape[0]),
         "auto_reattribute": bool(auto_reattribute),
+        "classifier": cls_mode,
+        "ml_active": bool(ml_active),
         "voice_attribution": clip["voice_attribution"],
         "voice_overrides": clip["voice_overrides"],
         "tonic": {
@@ -1790,6 +1867,8 @@ def _collect_clip_gamaka_spans(
     track_roles = clip["track_roles"]
     title, slice_label = _build_clip_title(meta, clip_id)
     clip_label = f"[{slice_label}] {truncate_dropdown_title(title, 42)}"
+    src = meta.get("source") or {}
+    video_id = str(src.get("video_id") or extract_youtube_video_id(str(src.get("url") or "")) or clip_id)
 
     vocal_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "vocal"), n_frames, hop_s=dt_s)
     violin_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "violin"), n_frames, hop_s=dt_s)
@@ -1841,15 +1920,19 @@ def _collect_clip_gamaka_spans(
             ev.end_s,
             raga=eff_raga,
         )
+        sc, ec = _extract_span_boundary_cents(times, cents_arr, voiced_arr, ev.start_s, ev.end_s)
         records.append(
             {
                 "clip_id": clip_id,
+                "video_id": video_id,
                 "clip_label": clip_label,
                 "voice": v_key,
                 "instrument": inst_slug,
                 "raga": eff_raga,
                 "t_start": round(float(ev.start_s), 3),
                 "t_end": round(float(ev.end_s), 3),
+                "start_cents": sc,
+                "end_cents": ec,
                 "heuristic_label": str(ev.primitive_id),
                 "verified_label": None,
                 "features": feats,
@@ -1984,3 +2067,43 @@ def compute_cluster_explore_payload(
         _CLUSTER_EXPLORE_CACHE.pop(next(iter(_CLUSTER_EXPLORE_CACHE)))
     _CLUSTER_EXPLORE_CACHE[cache_key] = payload
     return payload
+
+
+def train_gamaka_challenger_payload(
+    cache_dir: Path,
+    *,
+    annotations_path: Path,
+    ml_model_dir: Path,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
+) -> dict[str, Any]:
+    """Pool cached corpus spans + verified annotations and run Champion-vs-Challenger CV training."""
+    all_clips = list_cached_clips(cache_dir, instrument_overrides_path=instrument_overrides_path)
+    if not all_clips:
+        raise ValueError("No cached clips found in .cache/ for ML training.")
+
+    pooled_spans: list[dict[str, Any]] = []
+    for c in all_clips:
+        pooled_spans.extend(
+            _collect_clip_gamaka_spans(
+                cache_dir,
+                c["clip_id"],
+                auto_reattribute=auto_reattribute,
+                voice_overrides_path=voice_overrides_path,
+                instrument_overrides_path=instrument_overrides_path,
+            )
+        )
+
+    annotations = load_latest_annotations(annotations_path)
+    report = train_and_evaluate_challenger(
+        annotations,
+        pooled_spans,
+        model_dir=ml_model_dir,
+    )
+    return report
+
+
+def get_gamaka_ml_status_payload(ml_model_dir: Path) -> dict[str, Any]:
+    """Return trained status, Champion-vs-Challenger evaluation report, and Top-25 uncertain queue."""
+    return load_ml_status(ml_model_dir)
