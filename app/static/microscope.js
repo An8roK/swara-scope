@@ -460,6 +460,12 @@ class SwaraScopeWorkbench {
     this.currentPhraseMetrics = null;
     this.pinnedGhost = null;
     this.practiceDrawerOpen = false;
+    this.clusterDrawerOpen = false;
+    this.clusterMethod = "umap_hdbscan";
+    this.clusterInstrumentFilter = "all";
+    this.clusterMinSize = 25;
+    this.clusterK = 10;
+    this.clusterLoadedOnce = false;
     this.practiceRecordMode = null; // "shadow" | "callresp" | null
     this._practiceAutoStopTimer = null;
     this._practiceTrace = [];
@@ -485,6 +491,27 @@ class SwaraScopeWorkbench {
       document.getElementById("interplayHoverHud")
     );
     this.phaseView = new PhasePortraitView(document.getElementById("phaseCanvas"));
+    this.clusterExplorer =
+      typeof GamakaClusterExplorer === "function"
+        ? new GamakaClusterExplorer({
+            canvas: document.getElementById("clusterScatterCanvas"),
+            hoverHud: document.getElementById("clusterHoverHud"),
+            cardsWrap: document.getElementById("clusterCardsWrap"),
+            axisInfoEl: document.getElementById("clusterAxisInfo"),
+            statsEl: document.getElementById("clusterStatsText"),
+            detailBox: document.getElementById("clusterBulkBar"),
+            bulkLabelSelect: document.getElementById("clBulkLabelSelect"),
+            bulkVerifyBtn: document.getElementById("clBulkVerifyBtn"),
+            bulkFeedbackEl: document.getElementById("clBulkFeedback"),
+            onSelectSpan: (pt, autoPlay) => this._auditionClusterPoint(pt, autoPlay),
+            onBulkVerified: (out) => {
+              if (out && this.el.annoCounterPill) {
+                this.el.annoCounterPill.textContent = `Dataset: ${out.total_verified || 0} verified`;
+              }
+              if (this.activeClipId) this.refreshClipAnnotations(this.activeClipId);
+            },
+          })
+        : null;
 
     this._cacheDom();
     this._wireCallbacks();
@@ -497,6 +524,7 @@ class SwaraScopeWorkbench {
       this.kdeView.resize();
       this.interplayView.resize();
       this.phaseView.resize();
+      if (this.clusterExplorer) this.clusterExplorer.resize();
     });
 
     this.bootstrap();
@@ -536,6 +564,23 @@ class SwaraScopeWorkbench {
       practiceDrawerChevron: document.getElementById("practiceDrawerChevron"),
       practiceDrawerCloseBtn: document.getElementById("practiceDrawerCloseBtn"),
       practiceLabDrawer: document.getElementById("practiceLabDrawer"),
+      clusterDrawerToggleBtn: document.getElementById("clusterDrawerToggleBtn"),
+      clusterDrawerChevron: document.getElementById("clusterDrawerChevron"),
+      clusterDrawerCloseBtn: document.getElementById("clusterDrawerCloseBtn"),
+      clusterExplorerDrawer: document.getElementById("clusterExplorerDrawer"),
+      clusterColorSelect: document.getElementById("clusterColorSelect"),
+      clusterMinCsWrap: document.getElementById("clusterMinCsWrap"),
+      clusterMinCsSlider: document.getElementById("clusterMinCsSlider"),
+      clusterMinCsVal: document.getElementById("clusterMinCsVal"),
+      clusterKWrap: document.getElementById("clusterKWrap"),
+      clusterKSlider: document.getElementById("clusterKSlider"),
+      clusterKVal: document.getElementById("clusterKVal"),
+      clusterHideNoiseBtn: document.getElementById("clusterHideNoiseBtn"),
+      clusterAutoAuditionChk: document.getElementById("clusterAutoAuditionChk"),
+      clusterRunBtn: document.getElementById("clusterRunBtn"),
+      clusterResetZoomBtn: document.getElementById("clusterResetZoomBtn"),
+      clBulkVerifyBtn: document.getElementById("clBulkVerifyBtn"),
+      clusterStatsText: document.getElementById("clusterStatsText"),
       practiceLoopLabel: document.getElementById("practiceLoopLabel"),
       practiceMicStatus: document.getElementById("practiceMicStatus"),
       liveMicReadout: document.getElementById("liveMicReadout"),
@@ -736,12 +781,13 @@ class SwaraScopeWorkbench {
       });
     });
 
-    // Collapsible drawers (Raga Intelligence, Sangati Stack, Active Practice Lab — mutually exclusive)
+    // Collapsible drawers (Raga Intelligence, Sangati Stack, Active Practice Lab, Archetype Explorer — mutually exclusive)
     const setDrawerOpen = (open) => {
       this.ragaDrawerOpen = Boolean(open);
       if (this.ragaDrawerOpen) {
         if (this.sangatiDrawerOpen) setSangatiDrawerOpen(false);
         if (this.practiceDrawerOpen) setPracticeDrawerOpen(false);
+        if (this.clusterDrawerOpen) setClusterDrawerOpen(false);
       }
       if (this.el.ragaIntelDrawer) {
         this.el.ragaIntelDrawer.classList.toggle("collapsed", !this.ragaDrawerOpen);
@@ -759,6 +805,7 @@ class SwaraScopeWorkbench {
       if (this.sangatiDrawerOpen) {
         if (this.ragaDrawerOpen) setDrawerOpen(false);
         if (this.practiceDrawerOpen) setPracticeDrawerOpen(false);
+        if (this.clusterDrawerOpen) setClusterDrawerOpen(false);
       }
       if (this.el.sangatiStackDrawer) {
         this.el.sangatiStackDrawer.classList.toggle("collapsed", !this.sangatiDrawerOpen);
@@ -776,6 +823,7 @@ class SwaraScopeWorkbench {
       if (this.practiceDrawerOpen) {
         if (this.ragaDrawerOpen) setDrawerOpen(false);
         if (this.sangatiDrawerOpen) setSangatiDrawerOpen(false);
+        if (this.clusterDrawerOpen) setClusterDrawerOpen(false);
       }
       if (this.el.practiceLabDrawer) {
         this.el.practiceLabDrawer.classList.toggle("collapsed", !this.practiceDrawerOpen);
@@ -788,8 +836,107 @@ class SwaraScopeWorkbench {
         this.el.practiceDrawerChevron.textContent = this.practiceDrawerOpen ? "▾" : "▴";
       }
     };
+    const setClusterDrawerOpen = (open) => {
+      this.clusterDrawerOpen = Boolean(open);
+      if (this.clusterDrawerOpen) {
+        if (this.ragaDrawerOpen) setDrawerOpen(false);
+        if (this.sangatiDrawerOpen) setSangatiDrawerOpen(false);
+        if (this.practiceDrawerOpen) setPracticeDrawerOpen(false);
+      }
+      if (this.el.clusterExplorerDrawer) {
+        this.el.clusterExplorerDrawer.classList.toggle("collapsed", !this.clusterDrawerOpen);
+      }
+      if (this.el.clusterDrawerToggleBtn) {
+        this.el.clusterDrawerToggleBtn.classList.toggle("active", this.clusterDrawerOpen);
+        this.el.clusterDrawerToggleBtn.setAttribute("aria-expanded", String(this.clusterDrawerOpen));
+      }
+      if (this.el.clusterDrawerChevron) {
+        this.el.clusterDrawerChevron.textContent = this.clusterDrawerOpen ? "▾" : "▴";
+      }
+      if (this.clusterDrawerOpen) {
+        setTimeout(() => {
+          if (this.clusterExplorer) this.clusterExplorer.resize();
+        }, 40);
+        if (!this.clusterLoadedOnce) {
+          this.runClusterExplore();
+        }
+      }
+    };
     this._setSangatiDrawerOpen = setSangatiDrawerOpen;
     this._setPracticeDrawerOpen = setPracticeDrawerOpen;
+    this._setClusterDrawerOpen = setClusterDrawerOpen;
+
+    if (this.el.clusterDrawerToggleBtn) {
+      this.el.clusterDrawerToggleBtn.addEventListener("click", () => setClusterDrawerOpen(!this.clusterDrawerOpen));
+    }
+    if (this.el.clusterDrawerCloseBtn) {
+      this.el.clusterDrawerCloseBtn.addEventListener("click", () => setClusterDrawerOpen(false));
+    }
+    document.querySelectorAll("[data-cluster-method]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-cluster-method]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.clusterMethod = btn.dataset.clusterMethod;
+        if (this.el.clusterMinCsWrap) {
+          this.el.clusterMinCsWrap.classList.toggle("hidden", this.clusterMethod !== "umap_hdbscan");
+        }
+        if (this.el.clusterKWrap) {
+          this.el.clusterKWrap.classList.toggle("hidden", this.clusterMethod !== "pca_ward");
+        }
+        this.runClusterExplore();
+      });
+    });
+    document.querySelectorAll("[data-cluster-inst]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-cluster-inst]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.clusterInstrumentFilter = btn.dataset.clusterInst;
+        this.runClusterExplore();
+      });
+    });
+    if (this.el.clusterColorSelect) {
+      this.el.clusterColorSelect.addEventListener("change", (e) => {
+        if (this.clusterExplorer) this.clusterExplorer.setColorBy(e.target.value);
+      });
+    }
+    if (this.el.clusterMinCsSlider) {
+      this.el.clusterMinCsSlider.addEventListener("input", (e) => {
+        this.clusterMinSize = Number(e.target.value) || 25;
+        if (this.el.clusterMinCsVal) this.el.clusterMinCsVal.textContent = String(this.clusterMinSize);
+      });
+    }
+    if (this.el.clusterKSlider) {
+      this.el.clusterKSlider.addEventListener("input", (e) => {
+        this.clusterK = Number(e.target.value) || 10;
+        if (this.el.clusterKVal) this.el.clusterKVal.textContent = String(this.clusterK);
+      });
+    }
+    if (this.el.clusterHideNoiseBtn) {
+      this.el.clusterHideNoiseBtn.addEventListener("click", () => {
+        const next = !this.el.clusterHideNoiseBtn.classList.contains("active");
+        this.el.clusterHideNoiseBtn.classList.toggle("active", next);
+        this.el.clusterHideNoiseBtn.setAttribute("aria-pressed", String(next));
+        if (this.clusterExplorer) this.clusterExplorer.setHideNoise(next);
+      });
+    }
+    if (this.el.clusterAutoAuditionChk) {
+      this.el.clusterAutoAuditionChk.addEventListener("change", (e) => {
+        if (this.clusterExplorer) this.clusterExplorer.setAutoAudition(e.target.checked);
+      });
+    }
+    if (this.el.clusterRunBtn) {
+      this.el.clusterRunBtn.addEventListener("click", () => this.runClusterExplore());
+    }
+    if (this.el.clusterResetZoomBtn) {
+      this.el.clusterResetZoomBtn.addEventListener("click", () => {
+        if (this.clusterExplorer) this.clusterExplorer.resetViewport(true);
+      });
+    }
+    if (this.el.clBulkVerifyBtn) {
+      this.el.clBulkVerifyBtn.addEventListener("click", () => {
+        if (this.clusterExplorer) this.clusterExplorer.submitBulkVerify();
+      });
+    }
 
     if (this.el.practiceDrawerToggleBtn) {
       this.el.practiceDrawerToggleBtn.addEventListener("click", () => setPracticeDrawerOpen(!this.practiceDrawerOpen));
@@ -1237,6 +1384,65 @@ class SwaraScopeWorkbench {
         this.el.jobMessageText.textContent = `Polling error: ${err}`;
       }
     }, 1000);
+  }
+
+  async runClusterExplore() {
+    if (!this.clusterExplorer) return;
+    this.clusterLoadedOnce = true;
+    if (this.el.clusterRunBtn) {
+      this.el.clusterRunBtn.disabled = true;
+      this.el.clusterRunBtn.textContent = "Clustering…";
+    }
+    if (this.el.clusterStatsText) {
+      this.el.clusterStatsText.textContent = "Computing 25-feature corpus manifold…";
+    }
+
+    try {
+      const body = {
+        method: this.clusterMethod,
+        instruments: this.clusterInstrumentFilter === "all" ? null : [this.clusterInstrumentFilter],
+        min_cluster_size: this.clusterMinSize,
+        n_clusters: this.clusterK,
+        auto_reattribute: this.autoReattribute,
+      };
+      const res = await fetch("/api/clusters/explore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      this.clusterExplorer.setData(data);
+    } catch (err) {
+      if (this.el.clusterStatsText) {
+        this.el.clusterStatsText.textContent = `Cluster error: ${err.message || err}`;
+      }
+    } finally {
+      if (this.el.clusterRunBtn) {
+        this.el.clusterRunBtn.disabled = false;
+        this.el.clusterRunBtn.textContent = "Run / Refresh";
+      }
+    }
+  }
+
+  async _auditionClusterPoint(pt, autoPlay = true) {
+    if (!pt || !pt.clip_id) return;
+    if (pt.clip_id !== this.activeClipId) {
+      if (this.el.clipSelect) this.el.clipSelect.value = pt.clip_id;
+      await this.loadClip(pt.clip_id);
+    }
+    const dur = this.analysisData ? this.analysisData.duration_s : pt.t_end + 0.2;
+    const padS = 0.12;
+    const loopStart = Math.max(0, pt.t_start - padS);
+    const loopEnd = Math.min(dur, Math.max(pt.t_end + padS, loopStart + 0.2));
+    this.swaraView.focusTimeWindow(loopStart, loopEnd);
+    this.setActiveLoop(loopStart, loopEnd, true);
+    if (autoPlay && this.audio) {
+      this.audio.seek(loopStart);
+      if (!this.audio.isPlaying) {
+        this.audio.play();
+      }
+    }
   }
 
   async bootstrap() {

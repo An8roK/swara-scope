@@ -18,7 +18,9 @@ import pandas as pd
 import soundfile as sf
 from scipy.ndimage import gaussian_filter1d
 
+from app.annotations import load_latest_annotations
 from app.instrument_overrides import load_instrument_override
+from app.ml.cluster_engine import VALID_CLUSTER_METHODS, run_gamaka_clustering
 from app.voice_overrides import load_voice_overrides
 from app.youtube_meta import (
     extract_youtube_video_id,
@@ -595,14 +597,35 @@ _RAGA_PROFILE_CACHE_MAX = 64
 _INTERPLAY_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _INTERPLAY_CACHE_MAX = 48
 
+# Per-clip extracted 25-feature gamaka span cache for instant cross-corpus clustering switches
+_CLIP_SPANS_CACHE: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+_CLIP_SPANS_CACHE_MAX = 64
+
+# Corpus-level clustering result cache keyed by
+# (cache_dir, corpus_sig, method, instruments_sig, min_cluster_size, n_clusters, auto_reattribute)
+_CLUSTER_EXPLORE_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_CLUSTER_EXPLORE_CACHE_MAX = 24
+
+
+def invalidate_cluster_cache(cache_dir: Path | None = None) -> None:
+    """Drop corpus-level clustering cache (e.g., after bulk annotation or clip override)."""
+    if cache_dir is None:
+        _CLUSTER_EXPLORE_CACHE.clear()
+        return
+    resolved = str(cache_dir.resolve())
+    stale = [k for k in _CLUSTER_EXPLORE_CACHE if len(k) >= 1 and k[0] == resolved]
+    for k in stale:
+        _CLUSTER_EXPLORE_CACHE.pop(k, None)
+
 
 def invalidate_clip_caches(cache_dir: Path, clip_id: str) -> None:
-    """Drop derived per-clip analysis caches after manual voice overrides mutate."""
+    """Drop derived per-clip analysis caches after manual voice/instrument overrides mutate."""
     resolved = str(cache_dir.resolve())
-    for cache_dict in (_SEGMENTATION_CACHE, _RAGA_PROFILE_CACHE, _INTERPLAY_CACHE):
+    for cache_dict in (_SEGMENTATION_CACHE, _RAGA_PROFILE_CACHE, _INTERPLAY_CACHE, _CLIP_SPANS_CACHE):
         stale = [k for k in cache_dict if len(k) >= 2 and k[0] == resolved and k[1] == clip_id]
         for k in stale:
             cache_dict.pop(k, None)
+    invalidate_cluster_cache(cache_dir)
 
 
 def _read_mono_audio(path: Path | None) -> tuple[np.ndarray | None, int | None]:
@@ -1621,3 +1644,231 @@ def compute_phrase_metrics_payload(
             "aligned_frames": int(shadow.aligned_frames),
         },
     }
+
+
+def _collect_clip_gamaka_spans(
+    cache_dir: Path,
+    clip_id: str,
+    *,
+    auto_reattribute: bool = True,
+    voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Extract (or fetch cached) 25-feature gamaka span records for one cached clip."""
+    clip = load_attributed_clip_contours(
+        cache_dir,
+        clip_id,
+        tonic_hz=None,
+        auto_reattribute=auto_reattribute,
+        voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
+        need_kinematics=True,
+    )
+    meta = clip["meta"]
+    eff_raga = resolve_clip_raga(meta, clip_id, None)
+    cache_key = (
+        str(cache_dir.resolve()),
+        clip_id,
+        clip["mtime_ns"],
+        eff_raga,
+        bool(auto_reattribute),
+        clip["overrides_sig"],
+        clip["roles_sig"],
+    )
+    cached = _CLIP_SPANS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    df = clip["df"]
+    times = clip["times"]
+    n_frames = clip["n_frames"]
+    dt_s = clip["dt_s"]
+    eff_tonic_hz = clip["eff_tonic_hz"]
+    track_roles = clip["track_roles"]
+    title, slice_label = _build_clip_title(meta, clip_id)
+    clip_label = f"[{slice_label}] {truncate_dropdown_title(title, 42)}"
+
+    vocal_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "vocal"), n_frames, hop_s=dt_s)
+    violin_rms = compute_stem_rms_envelope(resolve_stem_file(cache_dir, clip_id, "violin"), n_frames, hop_s=dt_s)
+
+    vocal_seg, violin_seg = get_cached_clip_segmentation(
+        cache_dir,
+        clip_id,
+        df,
+        vocal_cents=clip["vocal_cents"],
+        vocal_vel=clip["vocal_vel"],
+        vocal_voiced=clip["vocal_voiced"],
+        vocal_rms=vocal_rms,
+        violin_cents=clip["violin_cents"],
+        violin_vel=clip["violin_vel"],
+        violin_voiced=clip["violin_voiced"],
+        violin_rms=violin_rms,
+        eff_tonic_hz=eff_tonic_hz,
+        raga_key=eff_raga,
+        auto_reattribute=auto_reattribute,
+        overrides_sig=clip["overrides_sig"],
+        roles_sig=clip["roles_sig"],
+    )
+
+    lead_inst = str(track_roles.get("lead_instrument") or "vocal")
+    acc_inst = str(track_roles.get("accompaniment_instrument") or "violin")
+    if acc_inst == "none":
+        acc_inst = "violin"
+
+    voice_arrays = {
+        "vocal": (clip["vocal_cents"], clip["vocal_vel"], clip["vocal_voiced"], vocal_rms, lead_inst),
+        "violin": (clip["violin_cents"], clip["violin_vel"], clip["violin_voiced"], violin_rms, acc_inst),
+    }
+
+    records: list[dict[str, Any]] = []
+    for ev in (*vocal_seg.events, *violin_seg.events):
+        if ev.macro_state in (int(MacroState.UNVOICED), int(MacroState.TRANSITION)):
+            continue
+        if (ev.end_s - ev.start_s) < 0.08:
+            continue
+        v_key = "violin" if ev.voice == "violin" else "vocal"
+        cents_arr, vel_arr, voiced_arr, rms_arr, inst_slug = voice_arrays[v_key]
+        feats = extract_span_features(
+            times,
+            cents_arr,
+            vel_arr,
+            voiced_arr,
+            rms_arr,
+            ev.start_s,
+            ev.end_s,
+            raga=eff_raga,
+        )
+        records.append(
+            {
+                "clip_id": clip_id,
+                "clip_label": clip_label,
+                "voice": v_key,
+                "instrument": inst_slug,
+                "raga": eff_raga,
+                "t_start": round(float(ev.start_s), 3),
+                "t_end": round(float(ev.end_s), 3),
+                "heuristic_label": str(ev.primitive_id),
+                "verified_label": None,
+                "features": feats,
+            }
+        )
+
+    if len(_CLIP_SPANS_CACHE) >= _CLIP_SPANS_CACHE_MAX:
+        _CLIP_SPANS_CACHE.pop(next(iter(_CLIP_SPANS_CACHE)))
+    _CLIP_SPANS_CACHE[cache_key] = records
+    return records
+
+
+def compute_cluster_explore_payload(
+    cache_dir: Path,
+    *,
+    method: str = "umap_hdbscan",
+    clip_ids: list[str] | None = None,
+    instruments: list[str] | None = None,
+    min_cluster_size: int = 25,
+    n_clusters: int = 10,
+    auto_reattribute: bool = True,
+    annotations_path: Path | None = None,
+    voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
+) -> dict[str, Any]:
+    """Pool 25-feature gamaka spans across cached clips and cluster via UMAP+HDBSCAN or PCA+Ward."""
+    method_norm = str(method).strip().lower()
+    if method_norm not in VALID_CLUSTER_METHODS:
+        raise ValueError(
+            f"Unsupported clustering method '{method}'. Expected one of {sorted(VALID_CLUSTER_METHODS)}."
+        )
+
+    eff_min_cs = max(5, min(200, int(min_cluster_size)))
+    eff_k = max(2, min(24, int(n_clusters)))
+
+    all_clips = list_cached_clips(cache_dir, instrument_overrides_path=instrument_overrides_path)
+    available_ids = [c["clip_id"] for c in all_clips]
+    if clip_ids is not None:
+        avail_set = set(available_ids)
+        target_ids = [cid for cid in clip_ids if cid in avail_set]
+    else:
+        target_ids = available_ids
+
+    if not target_ids:
+        raise ValueError("No valid cached clips found for clustering.")
+
+    inst_filter: tuple[str, ...] | None = None
+    if instruments is not None:
+        cleaned = sorted({str(x).strip().lower() for x in instruments if str(x).strip()})
+        if cleaned and "all" not in cleaned:
+            inst_filter = tuple(cleaned)
+
+    def _mtime(p: Path | None) -> int:
+        return p.stat().st_mtime_ns if (p is not None and p.is_file()) else 0
+
+    clip_sig = tuple(
+        (cid, _mtime(cache_dir / cid / "pitch_curves.parquet"))
+        for cid in sorted(target_ids)
+    )
+    cache_key = (
+        str(cache_dir.resolve()),
+        clip_sig,
+        _mtime(voice_overrides_path),
+        _mtime(instrument_overrides_path),
+        _mtime(annotations_path),
+        method_norm,
+        inst_filter,
+        eff_min_cs,
+        eff_k,
+        bool(auto_reattribute),
+    )
+    cached = _CLUSTER_EXPLORE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    # Build lookup of verified annotations so clustered dots reflect human verdicts
+    verified_exact: dict[tuple[str, str, float, float], str] = {}
+    verified_by_clip_voice: dict[tuple[str, str], list[tuple[float, float, str]]] = {}
+    if annotations_path is not None:
+        for rec in load_latest_annotations(annotations_path):
+            cid = str(rec.get("clip_id", ""))
+            v = str(rec.get("voice", ""))
+            s_t = float(rec.get("start_s", 0.0))
+            e_t = float(rec.get("end_s", 0.0))
+            lbl = str(rec.get("true_label", ""))
+            if not lbl:
+                continue
+            verified_exact[(cid, v, round(s_t, 2), round(e_t, 2))] = lbl
+            verified_by_clip_voice.setdefault((cid, v), []).append((s_t, e_t, lbl))
+
+    pooled_spans: list[dict[str, Any]] = []
+    for cid in target_ids:
+        clip_spans = _collect_clip_gamaka_spans(
+            cache_dir,
+            cid,
+            auto_reattribute=auto_reattribute,
+            voice_overrides_path=voice_overrides_path,
+            instrument_overrides_path=instrument_overrides_path,
+        )
+        for sp in clip_spans:
+            if inst_filter is not None and sp["instrument"] not in inst_filter:
+                continue
+            v_lbl = verified_exact.get((cid, sp["voice"], round(sp["t_start"], 2), round(sp["t_end"], 2)))
+            if v_lbl is None:
+                for s_a, e_a, lbl_a in verified_by_clip_voice.get((cid, sp["voice"]), ()):
+                    if abs(s_a - sp["t_start"]) <= 0.05 and abs(e_a - sp["t_end"]) <= 0.05:
+                        v_lbl = lbl_a
+                        break
+            if v_lbl is not None:
+                pooled_spans.append({**sp, "verified_label": v_lbl})
+            else:
+                pooled_spans.append(sp)
+
+    res = run_gamaka_clustering(
+        pooled_spans,
+        method=method_norm,
+        min_cluster_size=eff_min_cs,
+        n_clusters=eff_k,
+    )
+    payload = res.to_dict()
+
+    if len(_CLUSTER_EXPLORE_CACHE) >= _CLUSTER_EXPLORE_CACHE_MAX:
+        _CLUSTER_EXPLORE_CACHE.pop(next(iter(_CLUSTER_EXPLORE_CACHE)))
+    _CLUSTER_EXPLORE_CACHE[cache_key] = payload
+    return payload

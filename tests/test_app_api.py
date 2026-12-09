@@ -107,12 +107,14 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.5.4" in res.text
+    assert "v0.6.0" in res.text
     assert "3060" not in res.text
     assert "ragaSearchInput" in res.text
     assert "ragaPickerMenu" in res.text
     assert "leadInstrumentSelect" in res.text
     assert "accompInstrumentSelect" in res.text
+    assert "clusterExplorerDrawer" in res.text
+    assert "clusterScatterCanvas" in res.text
     assert "autoReattributeBtn" in res.text
     assert "flipVoiceBtn" in res.text
     assert "swaraCanvas" in res.text
@@ -790,6 +792,142 @@ def test_instruments_override_endpoint_and_dynamic_headroom(
         json={"lead_instrument": "vocal", "accompaniment_instrument": "violin"},
     )
     assert restore.status_code == 200
+
+
+def test_bulk_label_endpoint_and_explore_api(tmp_path: Path) -> None:
+    """Verify POST /api/clusters/explore (both methods + 400) and POST /api/clusters/bulk_label."""
+    cache_root = tmp_path / "cluster_api_cache"
+    store = CacheStore(cache_root)
+    run_key = compute_run_key({"fixture": "cluster_api_multi_span", "tonic_hz": FIXTURE_TONIC_HZ})
+
+    duration_s = 12.0
+    n_samples = int(duration_s * SR)
+    t_audio = np.arange(n_samples, dtype=np.float64) / float(SR)
+    vocal_wav = (0.4 * np.sin(2.0 * np.pi * FIXTURE_TONIC_HZ * t_audio)).astype(np.float32)
+    violin_wav = (0.35 * np.sin(2.0 * np.pi * (FIXTURE_TONIC_HZ * 1.5) * t_audio)).astype(np.float32)
+    mix_wav = (0.5 * vocal_wav + 0.5 * violin_wav).astype(np.float32)
+    store.save_stem(run_key, "mix", mix_wav, SR, audio_format="flac")
+    store.save_stem(run_key, "vocal", vocal_wav, SR, audio_format="flac")
+    store.save_stem(run_key, "violin", violin_wav, SR, audio_format="flac")
+
+    # Alternating holds, kampitas, and glides yielding >= 20 segmented gamaka events
+    times = np.arange(0.0, duration_s + 1e-9, 0.01, dtype=np.float64)
+    v_cents = np.full_like(times, np.nan)
+    a_cents = np.full_like(times, np.nan)
+    for k in range(10):
+        t0 = 0.2 + k * 1.15
+        m_hold = (times >= t0) & (times <= t0 + 0.42)
+        m_osc = (times >= t0 + 0.50) & (times <= t0 + 1.02)
+        v_cents[m_hold] = 700.0
+        v_cents[m_osc] = 300.0 + 95.0 * np.sin(2.0 * np.pi * 5.2 * (times[m_osc] - (t0 + 0.50)))
+        a_cents[m_hold] = 700.0 + 450.0 * ((times[m_hold] - t0) / 0.42)
+        a_cents[m_osc] = 1200.0
+
+    v_voiced = np.isfinite(v_cents)
+    a_voiced = np.isfinite(a_cents)
+    v_f0 = np.where(v_voiced, FIXTURE_TONIC_HZ * np.power(2.0, np.nan_to_num(v_cents) / 1200.0), np.nan)
+    a_f0 = np.where(a_voiced, FIXTURE_TONIC_HZ * np.power(2.0, np.nan_to_num(a_cents) / 1200.0), np.nan)
+
+    vc = PitchCurve(times_s=times, f0_hz=v_f0, cents=v_cents, voiced=v_voiced, tonic_hz=FIXTURE_TONIC_HZ)
+    ac = PitchCurve(times_s=times, f0_hz=a_f0, cents=a_cents, voiced=a_voiced, tonic_hz=FIXTURE_TONIC_HZ)
+    store.save_pitch_curves(
+        run_key,
+        vc,
+        ac,
+        vocal_kinematics=compute_pitch_kinematics(times, v_cents, v_voiced),
+        violin_kinematics=compute_pitch_kinematics(times, a_cents, a_voiced),
+    )
+    store.save_metadata(
+        run_key,
+        {
+            "created_utc": "2026-12-08T00:00:00+00:00",
+            "source": {
+                "url": "https://www.youtube.com/watch?v=-MJ06Vu688k",
+                "start_s": 0.0,
+                "end_s": duration_s,
+                "duration_s": duration_s,
+                "sample_rate": SR,
+            },
+            "tonic": {"tonic_hz": FIXTURE_TONIC_HZ, "note_name": "C#3", "kattai": "1.5 kattai (C#)", "confidence": 0.95},
+            "pitch_coverage": {"frames": int(times.size), "vocal_voiced_pct": 80.0, "violin_voiced_pct": 80.0},
+        },
+    )
+
+    ann_path = tmp_path / "annotations_bulk_test.jsonl"
+    app = create_app(
+        cache_dir=cache_root,
+        model_dir=cache_root / "models",
+        annotations_path=ann_path,
+        voice_overrides_path=tmp_path / "voice_ov.jsonl",
+        instrument_overrides_path=tmp_path / "inst_ov.jsonl",
+    )
+    client = TestClient(app)
+
+    # 1. Explore via PCA + Ward
+    res_pca = client.post(
+        "/api/clusters/explore",
+        json={"method": "pca_ward", "n_clusters": 4},
+    )
+    assert res_pca.status_code == 200
+    pca_data = res_pca.json()
+    json.dumps(pca_data, allow_nan=False)
+    assert pca_data["effective_method"] == "pca_ward"
+    assert pca_data["n_spans"] >= 20
+    assert pca_data["n_clusters"] == 4
+    assert len(pca_data["points"]) == pca_data["n_spans"]
+    assert "pc1_loadings" in pca_data["axis_info"]
+
+    # 2. Explore via UMAP + HDBSCAN
+    res_umap = client.post(
+        "/api/clusters/explore",
+        json={"method": "umap_hdbscan", "min_cluster_size": 5},
+    )
+    assert res_umap.status_code == 200
+    umap_data = res_umap.json()
+    json.dumps(umap_data, allow_nan=False)
+    assert umap_data["n_spans"] >= 20
+    assert len(umap_data["clusters"]) >= 1
+
+    # 3. Invalid method -> 400
+    bad_method = client.post("/api/clusters/explore", json={"method": "kmeans_invalid"})
+    assert bad_method.status_code == 400
+
+    # 4. Bulk label bridge (non-duplicate append into isolated temp annotations file)
+    sample_pts = pca_data["points"][:3]
+    bulk_body = {
+        "items": [
+            {
+                "clip_id": p["clip_id"],
+                "voice": p["voice"],
+                "t_start": p["t_start"],
+                "t_end": p["t_end"],
+                "predicted_primitive": p["heuristic_label"],
+            }
+            for p in sample_pts
+        ],
+        "label": "kampita",
+        "cluster_id": sample_pts[0]["cluster_id"],
+        "source": "cluster_bulk_v0.6",
+    }
+    res_bulk = client.post("/api/clusters/bulk_label", json=bulk_body)
+    assert res_bulk.status_code == 200
+    b_out = res_bulk.json()
+    assert b_out["added"] == 3
+    assert b_out["total_verified"] == 3
+    assert ann_path.is_file()
+
+    # Re-submitting identical spans with same label skips duplicates cleanly
+    res_dup = client.post("/api/clusters/bulk_label", json=bulk_body)
+    assert res_dup.status_code == 200
+    assert res_dup.json()["added"] == 0
+    assert res_dup.json()["total_verified"] == 3
+
+    # Invalid taxonomy label -> 400
+    bad_lbl = client.post(
+        "/api/clusters/bulk_label",
+        json={**bulk_body, "label": "not_a_real_gamaka"},
+    )
+    assert bad_lbl.status_code == 400
 
 
 def test_ragas_catalog_endpoint_and_nalinakanthi_profile(

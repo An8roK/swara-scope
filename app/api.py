@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from app.analysis import (
     PRACTICE_STEM_ORDER,
     build_clip_analysis_payload,
+    compute_cluster_explore_payload,
     compute_interplay_payload,
     compute_motif_search_payload,
     compute_phrase_metrics_payload,
@@ -31,6 +32,7 @@ from app.analysis import (
     compute_raga_profile_payload,
     compute_span_features_for_clip,
     invalidate_clip_caches,
+    invalidate_cluster_cache,
     list_cached_clips,
     load_attributed_clip_contours,
     resolve_stem_file,
@@ -38,6 +40,7 @@ from app.analysis import (
 from app.annotations import (
     append_annotation,
     load_latest_annotations,
+    span_dedup_key,
     summarize_annotations,
 )
 from app.instrument_overrides import save_instrument_override
@@ -52,6 +55,7 @@ from app.youtube_meta import (
 from core import __version__ as CORE_VERSION
 from core.cache import CacheStore, compute_file_sha256, compute_run_key
 from core.gamaka import (
+    GAMAKA_REGISTRY,
     analyze_kampita,
     compute_pitch_kinematics,
     compute_shadowing_lag,
@@ -120,6 +124,31 @@ class VoiceOverrideRequest(BaseModel):
 class InstrumentOverrideRequest(BaseModel):
     lead_instrument: str = Field(..., description="Lead instrument slug (vocal, veena, flute, violin, ...)")
     accompaniment_instrument: str = Field(..., description="Accompaniment instrument slug (violin or none)")
+
+
+class ClusterExploreRequest(BaseModel):
+    method: str = Field(default="umap_hdbscan", description="'umap_hdbscan' or 'pca_ward'")
+    clip_ids: list[str] | None = Field(default=None, description="Optional subset of clip IDs; None pools all cached clips")
+    instruments: list[str] | None = Field(default=None, description="Optional instrument filter list")
+    min_cluster_size: int = Field(default=25, description="HDBSCAN min_cluster_size (5..200)")
+    n_clusters: int = Field(default=10, description="Ward cluster count K (2..24)")
+    auto_reattribute: bool = Field(default=True, description="Use auto-routed contours")
+
+
+class BulkLabelItem(BaseModel):
+    clip_id: str = Field(..., min_length=4)
+    voice: Literal["vocal", "violin"] = Field(...)
+    t_start: float = Field(..., ge=0.0)
+    t_end: float = Field(..., gt=0.0)
+    predicted_primitive: str | None = Field(default=None)
+
+
+class BulkLabelRequest(BaseModel):
+    items: list[BulkLabelItem] = Field(..., description="Span items to label")
+    label: str = Field(..., min_length=1, description="Canonical gamaka taxonomy label")
+    cluster_id: int | None = Field(default=None)
+    source: str = Field(default="cluster_bulk_v0.6")
+    auto_reattribute: bool = Field(default=True)
 
 
 class AnnotationCreateRequest(BaseModel):
@@ -580,8 +609,112 @@ def create_api_router(
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Failed to save annotation: {exc}") from exc
+        invalidate_cluster_cache(resolved_cache)
         summary = summarize_annotations(resolved_annotations)
         return {"annotation": record, "summary": summary}
+
+    @router.post("/clusters/explore")
+    async def post_clusters_explore(body: ClusterExploreRequest) -> dict[str, Any]:
+        if body.clip_ids is not None:
+            for cid in body.clip_ids:
+                _validate_clip_id(cid, resolved_cache)
+        try:
+            return await asyncio.to_thread(
+                compute_cluster_explore_payload,
+                resolved_cache,
+                method=body.method,
+                clip_ids=body.clip_ids,
+                instruments=body.instruments,
+                min_cluster_size=body.min_cluster_size,
+                n_clusters=body.n_clusters,
+                auto_reattribute=body.auto_reattribute,
+                annotations_path=resolved_annotations,
+                voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to run gamaka clustering: {exc}") from exc
+
+    @router.post("/clusters/bulk_label")
+    async def post_clusters_bulk_label(body: BulkLabelRequest) -> dict[str, Any]:
+        valid_labels = set(GAMAKA_REGISTRY.keys()) | {"multi_swara", "not_an_ornament"}
+        label_norm = body.label.strip().lower()
+        if label_norm not in valid_labels:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid gamaka label '{body.label}'. Expected canonical primitive or structural label.",
+            )
+        if not body.items:
+            raise HTTPException(status_code=400, detail="Bulk label request must contain at least one span item.")
+
+        existing_map = {
+            span_dedup_key(rec): str(rec.get("true_label", ""))
+            for rec in load_latest_annotations(resolved_annotations)
+        }
+
+        added = 0
+        skipped = 0
+        seen_batch: set[tuple[str, str, float, float]] = set()
+        note_str = f"{body.source} (cluster={body.cluster_id})" if body.cluster_id is not None else body.source
+
+        for item in body.items:
+            _validate_clip_id(item.clip_id, resolved_cache)
+            if item.t_end <= item.t_start:
+                skipped += 1
+                continue
+            dedup_k = (item.clip_id, item.voice, round(float(item.t_start), 2), round(float(item.t_end), 2))
+            if dedup_k in seen_batch or existing_map.get(dedup_k) == label_norm:
+                skipped += 1
+                continue
+            seen_batch.add(dedup_k)
+
+            feats, eff_tonic_hz, eff_raga = compute_span_features_for_clip(
+                resolved_cache,
+                item.clip_id,
+                voice=item.voice,
+                start_s=item.t_start,
+                end_s=item.t_end,
+                auto_reattribute=body.auto_reattribute,
+                voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
+            )
+            predicted = item.predicted_primitive or "cluster_span"
+            if label_norm == "multi_swara":
+                status = "multi_swara"
+            elif label_norm == "not_an_ornament":
+                status = "rejected"
+            elif predicted == label_norm:
+                status = "confirmed"
+            else:
+                status = "relabeled"
+
+            append_annotation(
+                resolved_annotations,
+                clip_id=item.clip_id,
+                voice=item.voice,
+                start_s=item.t_start,
+                end_s=item.t_end,
+                tonic_hz=eff_tonic_hz,
+                raga=eff_raga,
+                predicted_primitive=predicted,
+                true_label=label_norm,
+                status=status,
+                features=feats,
+                notes=note_str,
+            )
+            existing_map[dedup_k] = label_norm
+            added += 1
+
+        invalidate_cluster_cache(resolved_cache)
+        summary = summarize_annotations(resolved_annotations)
+        return {
+            "added": added,
+            "skipped": skipped,
+            "total_verified": summary["total"],
+            "summary": summary,
+        }
 
     @router.get("/annotations")
     async def get_annotations(clip_id: str | None = Query(default=None)) -> dict[str, Any]:

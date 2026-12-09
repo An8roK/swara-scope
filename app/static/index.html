@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.5.4</span>
+          <span class="brand-badge">v0.6.0</span>
         </div>
       </div>
 
@@ -169,6 +169,10 @@
             <span id="sangatiDrawerChevron" class="drawer-chevron">▴</span>
           </button>
         </div>
+        <button id="clusterDrawerToggleBtn" class="cluster-drawer-btn" type="button" aria-expanded="false" aria-controls="clusterExplorerDrawer" title="Toggle Unsupervised Gamaka Archetype Explorer (UMAP+HDBSCAN / PCA+Ward)">
+          <span>Archetype Explorer</span>
+          <span id="clusterDrawerChevron" class="drawer-chevron">▴</span>
+        </button>
         <button id="practiceDrawerToggleBtn" class="practice-drawer-btn" type="button" aria-expanded="false" aria-controls="practiceLabDrawer" title="Toggle Active Practice Lab (Stem Mixer & Live Mic Shadow)">
           <span>Practice Lab</span>
           <span id="practiceDrawerChevron" class="drawer-chevron">▴</span>
@@ -575,6 +579,107 @@
       </div>
     </section>
 
+    <!-- Collapsible Gamaka Archetype Explorer Drawer (SwaraScope v0.6.0) -->
+    <section id="clusterExplorerDrawer" class="cluster-explorer-drawer collapsed" aria-label="Unsupervised Gamaka Archetype Explorer">
+      <div class="raga-drawer-header">
+        <div class="raga-drawer-title-group">
+          <span class="panel-title">Gamaka Archetype Explorer</span>
+          <div class="mini-segmented" role="group" aria-label="Clustering method">
+            <button class="mini-seg-btn active" type="button" data-cluster-method="umap_hdbscan">UMAP + HDBSCAN</button>
+            <button class="mini-seg-btn" type="button" data-cluster-method="pca_ward">PCA + Ward</button>
+          </div>
+          <div class="cluster-inst-chips" role="group" aria-label="Instrument filter">
+            <button class="cl-inst-chip active" type="button" data-cluster-inst="all">All</button>
+            <button class="cl-inst-chip" type="button" data-cluster-inst="vocal">Vocal</button>
+            <button class="cl-inst-chip" type="button" data-cluster-inst="violin">Violin</button>
+            <button class="cl-inst-chip" type="button" data-cluster-inst="veena">Veena</button>
+            <button class="cl-inst-chip" type="button" data-cluster-inst="flute">Flute</button>
+          </div>
+          <label class="cl-ctrl-label" for="clusterColorSelect">Color</label>
+          <select id="clusterColorSelect" class="studio-select cl-mini-select" aria-label="Color scatter points by">
+            <option value="cluster" selected>Cluster</option>
+            <option value="heuristic">Heuristic Label</option>
+            <option value="instrument">Instrument</option>
+            <option value="raga">Raga</option>
+          </select>
+          <div id="clusterMinCsWrap" class="cl-slider-wrap">
+            <label class="cl-ctrl-label" for="clusterMinCsSlider">MinSize <strong id="clusterMinCsVal">25</strong></label>
+            <input id="clusterMinCsSlider" type="range" min="5" max="80" step="1" value="25" />
+          </div>
+          <div id="clusterKWrap" class="cl-slider-wrap hidden">
+            <label class="cl-ctrl-label" for="clusterKSlider">K <strong id="clusterKVal">10</strong></label>
+            <input id="clusterKSlider" type="range" min="3" max="20" step="1" value="10" />
+          </div>
+          <button id="clusterHideNoiseBtn" class="mini-toggle-btn" type="button" aria-pressed="false" title="Hide HDBSCAN noise (-1) points">Hide Noise</button>
+          <label class="cl-check-label" title="Automatically play audio when clicking a scatter dot or medoid exemplar">
+            <input id="clusterAutoAuditionChk" type="checkbox" checked />
+            <span>Auto-Audition</span>
+          </label>
+          <button id="clusterRunBtn" class="primary-btn cl-run-btn" type="button">Run / Refresh</button>
+        </div>
+        <div class="cl-header-right">
+          <span id="clusterStatsText" class="panel-subtitle">Idle</span>
+          <button id="clusterResetZoomBtn" class="ghost-btn raga-close-btn" type="button" title="Reset 2D scatter zoom">Reset Map</button>
+          <button id="clusterDrawerCloseBtn" class="ghost-btn raga-close-btn" type="button" title="Collapse Archetype Explorer">▾ Collapse</button>
+        </div>
+      </div>
+
+      <div class="cluster-drawer-grid">
+        <!-- Left: Interactive 2D Manifold Scatter Canvas -->
+        <div class="raga-card cluster-scatter-card">
+          <div class="raga-card-head">
+            <span class="metric-label">2D Acoustic Manifold</span>
+            <span id="clusterAxisInfo" class="raga-card-sub">Wheel to zoom · Drag to pan · Click any dot to audition</span>
+          </div>
+          <div class="cluster-canvas-wrap">
+            <canvas id="clusterScatterCanvas"></canvas>
+            <div id="clusterHoverHud" class="hover-hud hidden"></div>
+          </div>
+        </div>
+
+        <!-- Right: Discovered Archetype Cards + Bulk-Verify Bridge -->
+        <div class="raga-card cluster-sidebar-card">
+          <div id="clusterBulkBar" class="cluster-bulk-bar hidden">
+            <div class="cl-bulk-row">
+              <strong id="clBulkTitle" class="cl-bulk-title">Cluster #0 · 0 core spans (prob ≥ 0.70)</strong>
+              <span id="clBulkFeedback" class="cl-bulk-feedback"></span>
+            </div>
+            <div class="cl-bulk-row">
+              <label class="cl-ctrl-label" for="clBulkLabelSelect">Verify Core as</label>
+              <select id="clBulkLabelSelect" class="studio-select cl-mini-select">
+                <option value="nyasa">Nyasa / Hold</option>
+                <option value="kampita" selected>Kampita</option>
+                <option value="andolita">Andolita</option>
+                <option value="tiripa">Tiripa</option>
+                <option value="plavita">Plavita</option>
+                <option value="lina">Lina</option>
+                <option value="etrajaru">Etrajāru</option>
+                <option value="irakkajaru">Irakkajāru</option>
+                <option value="dhalu">Dhalu</option>
+                <option value="nokku">Nokku</option>
+                <option value="orikkai">Orikkai</option>
+                <option value="odukkal">Odukkal</option>
+                <option value="namita">Namita</option>
+                <option value="ravai_khandippu">Ravai / Khandippu</option>
+                <option value="sphurita">Sphurita</option>
+                <option value="tripuccha">Tripuccha</option>
+                <option value="ahata">Ahata</option>
+                <option value="pratyahata">Pratyahata</option>
+                <option value="vali_kurula">Vali / Kurula</option>
+                <option value="murchana">Murchana</option>
+                <option value="multi_swara">Multi-Swara Phrase</option>
+                <option value="not_an_ornament">Not an Ornament</option>
+              </select>
+              <button id="clBulkVerifyBtn" class="anno-btn confirm" type="button">Bulk Verify (0)</button>
+            </div>
+          </div>
+          <div id="clusterCardsWrap" class="cluster-cards-wrap">
+            <span class="pill-empty">Click Run / Refresh to discover gamaka archetypes across cached clips</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Collapsible Active Practice Lab Drawer (SwaraScope v0.5.0) -->
     <section id="practiceLabDrawer" class="raga-intel-drawer practice-drawer collapsed" aria-label="Active Practice Lab Drawer">
       <div class="raga-drawer-header">
@@ -765,6 +870,7 @@
   <script src="/static/audio.js"></script>
   <script src="/static/mic_tracker.js"></script>
   <script src="/static/canvas.js"></script>
+  <script src="/static/clusters.js"></script>
   <script src="/static/microscope.js"></script>
 </body>
 </html>
