@@ -13,7 +13,6 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 
 import numpy as np
-import torch
 
 from core.ingest.loader import resample_audio
 
@@ -209,6 +208,8 @@ def extract_f0(
     if tonic_hz <= 0:
         raise ValueError(f"tonic_hz must be positive, got {tonic_hz}")
 
+    import torch
+
     resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     mono_16k = _prepare_mono_16k(audio, sample_rate)
     if mono_16k.size == 0:
@@ -310,6 +311,8 @@ def extract_dual_voice_pitch(
     min_voiced_frames: int = DEFAULT_MIN_VOICED_FRAMES,
 ) -> tuple[PitchCurve, PitchCurve]:
     """Extract aligned Vocal and Violin/Flute continuous pitch curves sharing one FCPE load."""
+    import torch
+
     resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     model = _spawn_fcpe_model(resolved_device)
     try:

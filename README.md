@@ -1,9 +1,9 @@
-# SwaraScope (`v0.7.0`)
+# SwaraScope (`v0.7.1`)
 
-**SwaraScope** is a headless, dual-voice microtonal pitch, *gamaka*, and raga-analytics workbench for Carnatic music—built around a strictly pure NumPy/SciPy DSP core (`core/`) and a FastAPI + Dark Oscilloscope visual workbench (`app/`), tuned for local consumer GPUs (`< 5.5 GiB` peak VRAM) with seamless CPU fallback.
+**SwaraScope** is a headless, dual-voice microtonal pitch, *gamaka*, and raga-analytics workbench for Carnatic music—built around a strictly pure NumPy/SciPy DSP core (`core/`) and a FastAPI + Dark Oscilloscope visual workbench (`app/`), tuned for local consumer GPUs (`< 5.5 GiB` peak VRAM) with seamless CPU fallback and a lean read-only Cloud Run showcase mode.
 
 - **Repository:** [github.com/An8roK/swara-scope](https://github.com/An8roK/swara-scope)
-- **Milestone:** `v0.7.0` — Complete end-to-end DSP, Raga Intelligence, Structural Discovery, Active Practice Lab, Unsupervised Archetype Explorer, and Champion-vs-Challenger ML Pipeline.
+- **Milestone:** `v0.7.1` — Complete end-to-end DSP, Raga Intelligence, Structural Discovery, Active Practice Lab, Unsupervised Archetype Explorer, Champion-vs-Challenger ML Pipeline, and Read-Only Cloud Run Showcase Deployment.
 
 ---
 
@@ -103,4 +103,34 @@ When you return to expand the verified gamaka dataset and push the ML Challenger
 3. **Re-Benchmark & Promotion Gate:** Click **Train / Refresh Challenger** (`POST /api/ml/train`). Promotion from opt-in Challenger (`?classifier=ml`) to default Champion requires:
    - Out-of-fold `Δ Macro-F1 >= +0.03` over `heuristic_v021` on leak-free `video_id`-grouped CV,
    - Across `>= 3` independent video groups and `>= 3` eligible classes (`>= 5` verified spans per class).
-4. **Local Data Hygiene:** `.cache/`, `models/`, `data/models/`, `data/annotations.jsonl`, `data/voice_overrides.jsonl`, and `data/instrument_overrides.jsonl` are gitignored so personal labeling sessions and binary checkpoints stay local.
+4. **Local Data Hygiene:** `.cache/`, `models/`, `data/models/`, `deploy_bundle/`, `data/annotations.jsonl`, `data/voice_overrides.jsonl`, and `data/instrument_overrides.jsonl` are gitignored so personal labeling sessions and binary checkpoints stay local.
+
+---
+
+## Cloud Run Public Showcase Deployment
+
+Build a non-destructive, compacted 34-clip bundle in `deploy_bundle/` (96 kbps MP3 playback stems, portable attributed/span disk caches, trained ML challenger, and pre-baked UMAP clusters) without modifying `.cache/` or `data/`:
+
+```powershell
+.venv\Scripts\python.exe scripts/build_showcase_bundle.py
+```
+
+Deploy directly to Google Cloud Run (CPU-only lean container, `SWARASCOPE_PUBLIC_DEMO=1`, read-only showcase guardrail):
+
+```powershell
+gcloud run deploy swarascope-showcase `
+  --source . `
+  --region us-central1 `
+  --memory 2Gi `
+  --cpu 2 `
+  --allow-unauthenticated
+```
+
+Or preview the public read-only showcase locally against `deploy_bundle/`:
+
+```powershell
+$env:SWARASCOPE_PUBLIC_DEMO="1"
+$env:SWARASCOPE_CACHE_DIR="deploy_bundle/cache"
+$env:SWARASCOPE_DATA_DIR="deploy_bundle/data"
+.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8080
+```

@@ -8,8 +8,16 @@ from __future__ import annotations
 
 import gc
 from dataclasses import dataclass
+from typing import Any
 
-import torch
+
+def _lazy_torch() -> Any | None:
+    try:
+        import torch
+
+        return torch
+    except ImportError:
+        return None
 
 DEFAULT_VRAM_BUDGET_GB = 5.5
 BYTES_PER_GB = 1024.0 ** 3
@@ -45,7 +53,8 @@ class VRAMSnapshot:
 
 def reset_vram_peak() -> None:
     """Reset CUDA peak memory trackers before starting a GPU stage."""
-    if torch.cuda.is_available():
+    torch = _lazy_torch()
+    if torch is not None and torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
 
@@ -53,7 +62,8 @@ def reset_vram_peak() -> None:
 def release_vram() -> None:
     """Force garbage collection and empty CUDA allocator caches between stages."""
     gc.collect()
-    if torch.cuda.is_available():
+    torch = _lazy_torch()
+    if torch is not None and torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         if hasattr(torch.cuda, "ipc_collect"):
@@ -62,7 +72,8 @@ def release_vram() -> None:
 
 def snapshot_vram(stage: str, budget_gb: float = DEFAULT_VRAM_BUDGET_GB) -> VRAMSnapshot:
     """Capture current and peak CUDA allocated/reserved bytes for ``stage``."""
-    if not torch.cuda.is_available():
+    torch = _lazy_torch()
+    if torch is None or not torch.cuda.is_available():
         return VRAMSnapshot(
             stage=stage,
             peak_allocated_bytes=0,

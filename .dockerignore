@@ -1,0 +1,24 @@
+# Exclude local dev envs, raw lossless caches, user data, tests, and docs
+# while explicitly allowing deploy_bundle/ for the Cloud Run showcase image.
+.git/
+.gitignore
+.venv/
+venv/
+.cache/
+data/
+models/
+tests/
+scripts/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
+.env
+.env.*
+*.md
+*.log
+!deploy_bundle/
+!deploy_bundle/**

@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import __version__ as APP_VERSION
 from app.api import create_api_router
+from app.config import resolve_runtime_paths
 from core import __brand__
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -23,30 +24,27 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 def create_app(
     *,
     cache_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
     model_dir: str | Path | None = None,
     ml_model_dir: str | Path | None = None,
     annotations_path: str | Path | None = None,
     voice_overrides_path: str | Path | None = None,
     instrument_overrides_path: str | Path | None = None,
+    prebuilt_clusters_dir: str | Path | None = None,
+    public_demo: bool | None = None,
 ) -> FastAPI:
     """Create and configure the SwaraScope FastAPI workbench application."""
-    resolved_cache = Path(cache_dir) if cache_dir is not None else (REPO_ROOT / ".cache")
-    resolved_models = Path(model_dir) if model_dir is not None else (REPO_ROOT / "models")
-    resolved_ml_models = Path(ml_model_dir) if ml_model_dir is not None else (REPO_ROOT / "data" / "models")
-    resolved_annotations = (
-        Path(annotations_path)
-        if annotations_path is not None
-        else (REPO_ROOT / "data" / "annotations.jsonl")
-    )
-    resolved_voice_overrides = (
-        Path(voice_overrides_path)
-        if voice_overrides_path is not None
-        else (REPO_ROOT / "data" / "voice_overrides.jsonl")
-    )
-    resolved_instrument_overrides = (
-        Path(instrument_overrides_path)
-        if instrument_overrides_path is not None
-        else (REPO_ROOT / "data" / "instrument_overrides.jsonl")
+    paths = resolve_runtime_paths(
+        REPO_ROOT,
+        cache_dir=cache_dir,
+        data_dir=data_dir,
+        model_dir=model_dir,
+        ml_model_dir=ml_model_dir,
+        annotations_path=annotations_path,
+        voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
+        prebuilt_clusters_dir=prebuilt_clusters_dir,
+        public_demo=public_demo,
     )
 
     application = FastAPI(
@@ -57,12 +55,14 @@ def create_app(
 
     application.include_router(
         create_api_router(
-            resolved_cache,
-            resolved_models,
-            resolved_annotations,
-            resolved_voice_overrides,
-            resolved_instrument_overrides,
-            resolved_ml_models,
+            paths.cache_dir,
+            paths.model_dir,
+            paths.annotations_path,
+            paths.voice_overrides_path,
+            paths.instrument_overrides_path,
+            paths.ml_model_dir,
+            prebuilt_clusters_dir=paths.prebuilt_clusters_dir,
+            public_demo=paths.public_demo,
         )
     )
 

@@ -469,6 +469,7 @@ class SwaraScopeWorkbench {
     this.clusterLoadedOnce = false;
     this.classifierMode = "rules"; // "rules" (default champion) | "ml" (opt-in challenger)
     this.mlStatus = null;
+    this.publicDemo = false;
     this.practiceRecordMode = null; // "shadow" | "callresp" | null
     this._practiceAutoStopTimer = null;
     this._practiceTrace = [];
@@ -594,6 +595,9 @@ class SwaraScopeWorkbench {
       clusterRunBtn: document.getElementById("clusterRunBtn"),
       clusterResetZoomBtn: document.getElementById("clusterResetZoomBtn"),
       clBulkVerifyBtn: document.getElementById("clBulkVerifyBtn"),
+      clBulkLabelSelect: document.getElementById("clBulkLabelSelect"),
+      openAnalyzeModalBtn: document.getElementById("openAnalyzeModalBtn"),
+      publicDemoBadge: document.getElementById("publicDemoBadge"),
       clusterStatsText: document.getElementById("clusterStatsText"),
       practiceLoopLabel: document.getElementById("practiceLoopLabel"),
       practiceMicStatus: document.getElementById("practiceMicStatus"),
@@ -1512,11 +1516,60 @@ class SwaraScopeWorkbench {
 
   async bootstrap() {
     await Promise.all([
+      this.loadRuntimeConfig(),
       this.loadRagaCatalog(),
       this.refreshAnnotationSummary(),
       this.refreshMlStatus(),
     ]);
     await this.refreshClips();
+  }
+
+  async loadRuntimeConfig() {
+    try {
+      const res = await fetch("/api/config");
+      if (!res.ok) return;
+      const cfg = await res.json();
+      this.publicDemo = Boolean(cfg && cfg.public_demo);
+      this._applyPublicDemoUi();
+    } catch (_) {
+      // Non-fatal fallback to local writable mode
+    }
+  }
+
+  _applyPublicDemoUi() {
+    const ro = Boolean(this.publicDemo);
+    document.body.classList.toggle("public-demo", ro);
+    if (this.el.publicDemoBadge) {
+      this.el.publicDemoBadge.classList.toggle("hidden", !ro);
+    }
+    if (this.clusterExplorer && typeof this.clusterExplorer.setPublicDemo === "function") {
+      this.clusterExplorer.setPublicDemo(ro);
+    }
+    if (!ro) return;
+
+    const tip = "Read-only public showcase";
+    if (this.el.openAnalyzeModalBtn) {
+      this.el.openAnalyzeModalBtn.classList.add("hidden");
+    }
+    const disableEls = [
+      this.el.leadInstrumentSelect,
+      this.el.accompInstrumentSelect,
+      this.el.flipVoiceBtn,
+      this.el.resetFlipsBtn,
+      this.el.annoConfirmBtn,
+      this.el.annoRelabelSelect,
+      this.el.annoSaveBtn,
+      this.el.annoRejectBtn,
+      this.el.mlTrainBtn,
+      this.el.clBulkVerifyBtn,
+      this.el.clBulkLabelSelect,
+    ];
+    for (const el of disableEls) {
+      if (el) {
+        el.disabled = true;
+        el.title = tip;
+      }
+    }
   }
 
   async refreshMlStatus() {
@@ -1532,6 +1585,7 @@ class SwaraScopeWorkbench {
   }
 
   async runMlChallengerTrain() {
+    if (this.publicDemo) return;
     if (this.el.mlTrainBtn) {
       this.el.mlTrainBtn.disabled = true;
       this.el.mlTrainBtn.textContent = "Training CV…";
@@ -3103,8 +3157,11 @@ class SwaraScopeWorkbench {
       this.el.findSimilarBtn.disabled = !ok;
     }
     if (this.el.flipVoiceBtn) {
-      const canFlip = Boolean(this.activeClipId && win && (win.end - win.start) > 0.02);
+      const canFlip = !this.publicDemo && Boolean(this.activeClipId && win && (win.end - win.start) > 0.02);
       this.el.flipVoiceBtn.disabled = !canFlip;
+      if (this.publicDemo) {
+        this.el.flipVoiceBtn.title = "Read-only public showcase";
+      }
     }
   }
 

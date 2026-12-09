@@ -21,6 +21,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app import __version__ as APP_VERSION
 from app.analysis import (
     PRACTICE_STEM_ORDER,
     build_clip_analysis_payload,
@@ -31,6 +32,7 @@ from app.analysis import (
     compute_practice_eval_payload,
     compute_raga_profile_payload,
     compute_span_features_for_clip,
+    get_audio_media_type,
     get_gamaka_ml_status_payload,
     invalidate_clip_caches,
     invalidate_cluster_cache,
@@ -64,18 +66,10 @@ from core.gamaka import (
     export_raga_catalog,
     export_taxonomy,
 )
-from core.ingest import download_youtube_clip, load_wav, parse_timestamp_to_seconds
-from core.pitch import extract_dual_voice_pitch
-from core.separation import (
-    DEFAULT_PERCUSSION_MODEL,
-    DEFAULT_VOCAL_MODEL,
-    DEFAULT_VRAM_BUDGET_GB,
-    SeparationConfig,
-    release_vram,
-    reset_vram_peak,
-    separate_stems,
-    snapshot_vram,
-)
+
+# NOTE: Heavy GPU / ingest modules (core.ingest, core.pitch.extractor, core.separation)
+# are imported lazily inside _run_pipeline_sync / post_analyze so the showcase container
+# boots cleanly on CPU without torch, demucs, audio-separator, torchfcpe, or yt-dlp.
 
 _RANGE_HEADER_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,128}$")
@@ -201,9 +195,9 @@ def _iter_file_range(path: Path, start: int, end: int) -> Iterator[bytes]:
 
 def _build_range_response(path: Path, range_header: str | None) -> StreamingResponse:
     file_size = path.stat().st_size
-    media_type = "audio/flac" if path.suffix.lower() == ".flac" else (
-        mimetypes.guess_type(str(path))[0] or "audio/wav"
-    )
+    media_type = get_audio_media_type(path)
+    if media_type == "application/octet-stream":
+        media_type = mimetypes.guess_type(str(path))[0] or "audio/wav"
 
     if not range_header:
         headers = {
@@ -275,6 +269,9 @@ def create_api_router(
     voice_overrides_path: Path | None = None,
     instrument_overrides_path: Path | None = None,
     ml_model_dir: Path | None = None,
+    *,
+    prebuilt_clusters_dir: Path | None = None,
+    public_demo: bool = False,
 ) -> APIRouter:
     """Create the FastAPI router bound to ``cache_dir``, ``model_dir``, and JSONL stores."""
     router = APIRouter(prefix="/api", tags=["swarascope"])
@@ -285,6 +282,16 @@ def create_api_router(
         if ml_model_dir is not None
         else (Path(__file__).resolve().parents[1] / "data" / "models")
     )
+    resolved_prebuilt = (
+        prebuilt_clusters_dir.resolve()
+        if prebuilt_clusters_dir is not None
+        else (resolved_ml_models.parent / "prebuilt_clusters")
+    )
+    is_public_demo = bool(public_demo)
+
+    def _require_writable() -> None:
+        if is_public_demo:
+            raise HTTPException(status_code=403, detail="Disabled in public read-only showcase")
     resolved_annotations = (
         annotations_path.resolve()
         if annotations_path is not None
@@ -305,6 +312,18 @@ def create_api_router(
     gpu_lock = asyncio.Lock()
     jobs: dict[str, dict[str, Any]] = {}
 
+    @router.get("/config")
+    async def get_config() -> dict[str, Any]:
+        clips = list_cached_clips(
+            resolved_cache,
+            instrument_overrides_path=resolved_instrument_overrides,
+        )
+        return {
+            "version": APP_VERSION,
+            "public_demo": is_public_demo,
+            "clip_count": len(clips),
+        }
+
     @router.get("/taxonomy")
     async def get_taxonomy() -> dict[str, Any]:
         return export_taxonomy()
@@ -323,6 +342,7 @@ def create_api_router(
 
     @router.post("/clips/refresh_titles")
     async def post_refresh_clip_titles(force: bool = Query(default=False)) -> dict[str, Any]:
+        _require_writable()
         results = await asyncio.to_thread(
             backfill_cached_clip_titles,
             resolved_cache,
@@ -337,6 +357,7 @@ def create_api_router(
 
     @router.post("/clips/{clip_id}/instruments")
     async def post_clip_instruments(clip_id: str, body: InstrumentOverrideRequest) -> dict[str, Any]:
+        _require_writable()
         _validate_clip_id(clip_id, resolved_cache)
         try:
             roles = save_instrument_override(
@@ -427,6 +448,7 @@ def create_api_router(
 
     @router.post("/clips/{clip_id}/voice_override")
     async def post_voice_override(clip_id: str, body: VoiceOverrideRequest) -> dict[str, Any]:
+        _require_writable()
         _validate_clip_id(clip_id, resolved_cache)
         try:
             record = append_voice_override(
@@ -464,6 +486,7 @@ def create_api_router(
         clip_id: str,
         auto_reattribute: bool = Query(default=True),
     ) -> dict[str, Any]:
+        _require_writable()
         _validate_clip_id(clip_id, resolved_cache)
         cleared = clear_voice_overrides(resolved_voice_overrides, clip_id)
         invalidate_clip_caches(resolved_cache, clip_id)
@@ -504,12 +527,14 @@ def create_api_router(
                 status_code=404,
                 detail=f"Audio stem '{stem_norm}' not found for clip '{clip_id}'.",
             )
-        media_type = (
-            "audio/flac"
-            if stem_file.suffix.lower() == ".flac"
-            else (mimetypes.guess_type(str(stem_file))[0] or "audio/wav")
+        media_type = get_audio_media_type(stem_file)
+        if media_type == "application/octet-stream":
+            media_type = mimetypes.guess_type(str(stem_file))[0] or "audio/wav"
+        return FileResponse(
+            stem_file,
+            media_type=media_type,
+            headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=3600"},
         )
-        return FileResponse(stem_file, media_type=media_type)
 
     @router.get("/clips/{clip_id}/audio/{stem}")
     async def stream_clip_audio(clip_id: str, stem: str, request: Request) -> StreamingResponse:
@@ -591,6 +616,7 @@ def create_api_router(
 
     @router.post("/annotations", status_code=201)
     async def post_annotation(body: AnnotationCreateRequest) -> dict[str, Any]:
+        _require_writable()
         _validate_clip_id(body.clip_id, resolved_cache)
         if body.end_s <= body.start_s:
             raise HTTPException(status_code=422, detail="end_s must be strictly greater than start_s.")
@@ -633,6 +659,7 @@ def create_api_router(
 
     @router.post("/ml/train")
     async def post_ml_train(auto_reattribute: bool = Query(default=True)) -> dict[str, Any]:
+        _require_writable()
         try:
             return await asyncio.to_thread(
                 train_gamaka_challenger_payload,
@@ -667,6 +694,7 @@ def create_api_router(
                 annotations_path=resolved_annotations,
                 voice_overrides_path=resolved_voice_overrides,
                 instrument_overrides_path=resolved_instrument_overrides,
+                prebuilt_clusters_dir=resolved_prebuilt,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -675,6 +703,7 @@ def create_api_router(
 
     @router.post("/clusters/bulk_label")
     async def post_clusters_bulk_label(body: BulkLabelRequest) -> dict[str, Any]:
+        _require_writable()
         valid_labels = set(GAMAKA_REGISTRY.keys()) | {"multi_swara", "not_an_ornament"}
         label_norm = body.label.strip().lower()
         if label_norm not in valid_labels:
@@ -770,6 +799,19 @@ def create_api_router(
         return summarize_annotations(resolved_annotations, clip_id=clip_id)
 
     def _run_pipeline_sync(job_id: str, req: AnalyzeClipRequest) -> None:
+        from core.ingest import download_youtube_clip, load_wav, parse_timestamp_to_seconds
+        from core.pitch import extract_dual_voice_pitch
+        from core.separation import (
+            DEFAULT_PERCUSSION_MODEL,
+            DEFAULT_VOCAL_MODEL,
+            DEFAULT_VRAM_BUDGET_GB,
+            SeparationConfig,
+            release_vram,
+            reset_vram_peak,
+            separate_stems,
+            snapshot_vram,
+        )
+
         job = jobs[job_id]
         t_start = time.perf_counter()
         store = CacheStore(resolved_cache)
@@ -957,6 +999,9 @@ def create_api_router(
 
     @router.post("/analyze", status_code=202)
     async def post_analyze(req: AnalyzeClipRequest) -> dict[str, Any]:
+        _require_writable()
+        from core.ingest import parse_timestamp_to_seconds
+
         try:
             start_s = parse_timestamp_to_seconds(req.start)
             end_s = parse_timestamp_to_seconds(req.end)

@@ -66,6 +66,7 @@ class GamakaClusterExplorer {
     this.colorBy = "cluster"; // "cluster" | "heuristic" | "instrument" | "raga"
     this.hideNoise = false;
     this.autoAudition = true;
+    this.publicDemo = false;
     this.selectedClusterId = null;
     this.hoveredPoint = null;
     this.selectedPointId = null;
@@ -160,6 +161,11 @@ class GamakaClusterExplorer {
 
   setAutoAudition(on) {
     this.autoAudition = Boolean(on);
+  }
+
+  setPublicDemo(on) {
+    this.publicDemo = Boolean(on);
+    this._renderActiveClusterDetail();
   }
 
   selectCluster(clusterId) {
@@ -339,11 +345,21 @@ class GamakaClusterExplorer {
     }
     if (this.bulkVerifyBtn) {
       this.bulkVerifyBtn.textContent = `Bulk Verify (${corePts.length})`;
-      this.bulkVerifyBtn.disabled = corePts.length === 0;
+      this.bulkVerifyBtn.disabled = this.publicDemo || corePts.length === 0;
+      if (this.publicDemo) {
+        this.bulkVerifyBtn.title = "Read-only public showcase";
+      }
+    }
+    if (this.bulkLabelSelect) {
+      this.bulkLabelSelect.disabled = this.publicDemo;
+      if (this.publicDemo) {
+        this.bulkLabelSelect.title = "Read-only public showcase";
+      }
     }
   }
 
   async submitBulkVerify() {
+    if (this.publicDemo) return;
     if (this.selectedClusterId === null || !this.bulkLabelSelect || !this.data) return;
     const label = this.bulkLabelSelect.value;
     if (!label) return;

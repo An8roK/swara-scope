@@ -15,6 +15,7 @@ data/annotations.jsonl
 data/voice_overrides.jsonl
 data/instrument_overrides.jsonl
 data/models/
+deploy_bundle/
 *.wav
 *.flac
 *.mp3

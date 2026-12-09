@@ -63,9 +63,44 @@ from core.voice_attribution import (
 )
 
 PRACTICE_STEM_ORDER: tuple[str, ...] = ("mix", "vocal", "violin", "drone")
+SUPPORTED_AUDIO_EXTS: tuple[str, ...] = (".flac", ".mp3", ".ogg", ".wav")
+AUDIO_MEDIA_TYPES: dict[str, str] = {
+    ".flac": "audio/flac",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+}
 VALID_CLASSIFIER_MODES: frozenset[str] = frozenset({"rules", "ml"})
 _SPAN_SCHEMA_VERSION = "v0.7.0"
 _ATTRIBUTION_ALGO_VERSION = "v0.6.1"
+
+
+def get_audio_media_type(path: Path) -> str:
+    """Return accurate MIME media type for supported audio stem formats."""
+    return AUDIO_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+
+
+@lru_cache(maxsize=256)
+def _cached_file_sha256(path_str: str, mtime_ns: int, size_bytes: int) -> str:
+    """Fast memoized SHA-256 of small metadata/parquet files (portable across Docker COPY)."""
+    p = Path(path_str)
+    if not p.is_file():
+        return ""
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:24]
+
+
+def _file_content_hash(path: Path | None) -> str:
+    if path is None or not path.is_file():
+        return ""
+    st = path.stat()
+    return _cached_file_sha256(str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
 
 # Known reference concert titles for clean display in the Clip Drawer
 _KNOWN_YOUTUBE_TITLES: dict[str, str] = {
@@ -270,7 +305,7 @@ def list_available_practice_stems(cache_dir: Path, clip_id: str) -> list[str]:
         return []
     present: list[str] = []
     for name in PRACTICE_STEM_ORDER:
-        if any((stems_dir / f"{name}{ext}").is_file() for ext in (".flac", ".wav")):
+        if any((stems_dir / f"{name}{ext}").is_file() for ext in SUPPORTED_AUDIO_EXTS):
             present.append(name)
     return present
 
@@ -283,7 +318,7 @@ def resolve_stem_file(cache_dir: Path, clip_id: str, stem: str) -> Path | None:
     stems_dir = cache_dir / clip_id / "stems"
     if not stems_dir.is_dir():
         return None
-    for ext in (".flac", ".wav"):
+    for ext in SUPPORTED_AUDIO_EXTS:
         candidate = stems_dir / f"{canonical}{ext}"
         if candidate.is_file():
             return candidate
@@ -298,7 +333,10 @@ def _cached_rms_envelope(
     hop_s: float,
 ) -> tuple[float, ...]:
     """Compute and memoize a normalized [0, 1] perceptual 10 ms loudness envelope."""
-    samples, sr = sf.read(stem_path_str, dtype="float32", always_2d=False)
+    try:
+        samples, sr = sf.read(stem_path_str, dtype="float32", always_2d=False)
+    except Exception:
+        return tuple(0.5 for _ in range(max(0, n_frames)))
     if samples.ndim > 1:
         mono = np.mean(samples, axis=1, dtype=np.float32)
     else:
@@ -637,11 +675,12 @@ def invalidate_clip_caches(cache_dir: Path, clip_id: str) -> None:
         stale = [k for k in cache_dict if len(k) >= 2 and k[0] == resolved and k[1] == clip_id]
         for k in stale:
             cache_dict.pop(k, None)
-    disk_span_cache = cache_dir / clip_id / "spans_cache.json"
-    try:
-        disk_span_cache.unlink(missing_ok=True)
-    except OSError:
-        pass
+    for disk_name in ("spans_cache.json", "attributed_cache.json"):
+        disk_cache = cache_dir / clip_id / disk_name
+        try:
+            disk_cache.unlink(missing_ok=True)
+        except OSError:
+            pass
     invalidate_cluster_cache(cache_dir)
 
 
@@ -704,6 +743,77 @@ def _empty_reattribution_report(
     }
 
 
+def _compute_attributed_cache_signature(
+    *,
+    parquet_hash: str,
+    tonic_hz: float,
+    track_roles: TrackRoles,
+) -> str:
+    sig_obj = {
+        "attribution_algo_version": _ATTRIBUTION_ALGO_VERSION,
+        "parquet_hash": parquet_hash,
+        "tonic_hz": round(float(tonic_hz), 4),
+        "track_roles": [track_roles.lead_instrument, track_roles.accompaniment_instrument],
+    }
+    return hashlib.sha256(
+        json.dumps(sig_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _read_disk_attributed_cache(
+    cache_path: Path,
+    expected_signature: str,
+    expected_len: int,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]] | None:
+    if not cache_path.is_file():
+        return None
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("signature") != expected_signature:
+            return None
+        voc_list = raw.get("vocal_cents")
+        vln_list = raw.get("violin_cents")
+        report = raw.get("report")
+        if (
+            not isinstance(voc_list, list)
+            or not isinstance(vln_list, list)
+            or not isinstance(report, dict)
+            or len(voc_list) != expected_len
+            or len(vln_list) != expected_len
+        ):
+            return None
+        voc_arr = np.asarray([np.nan if v is None else float(v) for v in voc_list], dtype=np.float64)
+        vln_arr = np.asarray([np.nan if v is None else float(v) for v in vln_list], dtype=np.float64)
+        return voc_arr, vln_arr, report
+    except Exception:
+        return None
+
+
+def _write_disk_attributed_cache(
+    cache_path: Path,
+    signature: str,
+    vocal_cents: np.ndarray,
+    violin_cents: np.ndarray,
+    report: dict[str, Any],
+) -> None:
+    payload = {
+        "signature": signature,
+        "attribution_algo_version": _ATTRIBUTION_ALGO_VERSION,
+        "vocal_cents": _nan_to_none_list(vocal_cents, 3),
+        "violin_cents": _nan_to_none_list(violin_cents, 3),
+        "report": report,
+    }
+    tmp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _get_cached_voice_attribution(
     cache_dir: Path,
     clip_id: str,
@@ -725,6 +835,21 @@ def _get_cached_voice_attribution(
     cached = _VOICE_ATTRIBUTION_CACHE.get(cache_key)
     if cached is not None:
         return cached
+
+    parquet_path = cache_dir / clip_id / "pitch_curves.parquet"
+    parquet_hash = _file_content_hash(parquet_path)
+    disk_sig = _compute_attributed_cache_signature(
+        parquet_hash=parquet_hash,
+        tonic_hz=base_tonic_hz,
+        track_roles=track_roles,
+    )
+    disk_path = cache_dir / clip_id / "attributed_cache.json"
+    disk_hit = _read_disk_attributed_cache(disk_path, disk_sig, int(vocal_cents_base.size))
+    if disk_hit is not None:
+        if len(_VOICE_ATTRIBUTION_CACHE) >= _VOICE_ATTRIBUTION_CACHE_MAX:
+            _VOICE_ATTRIBUTION_CACHE.pop(next(iter(_VOICE_ATTRIBUTION_CACHE)))
+        _VOICE_ATTRIBUTION_CACHE[cache_key] = disk_hit
+        return disk_hit
 
     voc_path = resolve_stem_file(cache_dir, clip_id, "vocal")
     vln_path = resolve_stem_file(cache_dir, clip_id, "violin")
@@ -751,6 +876,7 @@ def _get_cached_voice_attribution(
         )
         res_tuple = (att.vocal_cents, att.violin_cents, att.report.to_dict())
 
+    _write_disk_attributed_cache(disk_path, disk_sig, res_tuple[0], res_tuple[1], res_tuple[2])
     if len(_VOICE_ATTRIBUTION_CACHE) >= _VOICE_ATTRIBUTION_CACHE_MAX:
         _VOICE_ATTRIBUTION_CACHE.pop(next(iter(_VOICE_ATTRIBUTION_CACHE)))
     _VOICE_ATTRIBUTION_CACHE[cache_key] = res_tuple
@@ -1737,21 +1863,21 @@ def compute_phrase_metrics_payload(
 
 def _compute_span_cache_signature(
     *,
-    parquet_mtime_ns: int,
+    parquet_hash: str,
     tonic_hz: float,
     raga: str,
     track_roles: TrackRoles,
     auto_reattribute: bool,
     overrides_sig: tuple[tuple[str, float, float, str], ...],
 ) -> str:
-    """Compute a deterministic SHA-256 signature for per-clip disk-cached gamaka spans."""
+    """Compute a portable SHA-256 signature for per-clip disk-cached gamaka spans."""
     ov_hash = hashlib.sha256(
         json.dumps(overrides_sig, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
     sig_obj = {
         "span_schema_version": _SPAN_SCHEMA_VERSION,
         "attribution_algo_version": _ATTRIBUTION_ALGO_VERSION,
-        "parquet_mtime_ns": int(parquet_mtime_ns),
+        "parquet_hash": str(parquet_hash),
         "tonic_hz": round(float(tonic_hz), 4),
         "raga": str(raga),
         "track_roles": [track_roles.lead_instrument, track_roles.accompaniment_instrument],
@@ -1833,8 +1959,9 @@ def _collect_clip_gamaka_spans(
     if cached is not None:
         return cached
 
+    parquet_hash = _file_content_hash(parquet_path)
     disk_sig = _compute_span_cache_signature(
-        parquet_mtime_ns=mtime_ns,
+        parquet_hash=parquet_hash,
         tonic_hz=base_tonic_hz,
         raga=eff_raga,
         track_roles=track_roles_obj,
@@ -1946,6 +2073,40 @@ def _collect_clip_gamaka_spans(
     return records
 
 
+def prebuilt_cluster_filename(feature_space: str) -> str:
+    """Canonical filename for pre-baked default UMAP explorer payloads."""
+    fs = str(feature_space).strip().lower()
+    return f"umap_default_{fs}.json"
+
+
+def compute_prebuilt_cluster_signature(
+    target_ids: list[str],
+    *,
+    method: str,
+    feature_space: str,
+    min_cluster_size: int,
+    auto_reattribute: bool,
+    annotations_path: Path | None,
+    voice_overrides_path: Path | None,
+    instrument_overrides_path: Path | None,
+) -> str:
+    sig_obj = {
+        "span_schema_version": _SPAN_SCHEMA_VERSION,
+        "attribution_algo_version": _ATTRIBUTION_ALGO_VERSION,
+        "clip_ids": sorted(target_ids),
+        "method": str(method),
+        "feature_space": str(feature_space),
+        "min_cluster_size": int(min_cluster_size),
+        "auto_reattribute": bool(auto_reattribute),
+        "annotations_hash": _file_content_hash(annotations_path),
+        "voice_overrides_hash": _file_content_hash(voice_overrides_path),
+        "instrument_overrides_hash": _file_content_hash(instrument_overrides_path),
+    }
+    return hashlib.sha256(
+        json.dumps(sig_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
 def compute_cluster_explore_payload(
     cache_dir: Path,
     *,
@@ -1959,6 +2120,7 @@ def compute_cluster_explore_payload(
     annotations_path: Path | None = None,
     voice_overrides_path: Path | None = None,
     instrument_overrides_path: Path | None = None,
+    prebuilt_clusters_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Pool 25-feature gamaka spans across cached clips and cluster via UMAP+HDBSCAN or PCA+Ward."""
     method_norm = str(method).strip().lower()
@@ -2015,6 +2177,44 @@ def compute_cluster_explore_payload(
     cached = _CLUSTER_EXPLORE_CACHE.get(cache_key)
     if cached is not None:
         return cached
+
+    # Fast path: hydrate pre-baked default UMAP explorer JSON (instant Cloud Run cold render)
+    is_default_umap = (
+        prebuilt_clusters_dir is not None
+        and method_norm == "umap_hdbscan"
+        and clip_ids is None
+        and inst_filter is None
+        and eff_min_cs == 25
+        and bool(auto_reattribute)
+        and fs_norm in {"all", "pitch_only"}
+    )
+    if is_default_umap:
+        pre_file = prebuilt_clusters_dir / prebuilt_cluster_filename(fs_norm)
+        if pre_file.is_file():
+            try:
+                expected_sig = compute_prebuilt_cluster_signature(
+                    target_ids,
+                    method=method_norm,
+                    feature_space=fs_norm,
+                    min_cluster_size=eff_min_cs,
+                    auto_reattribute=bool(auto_reattribute),
+                    annotations_path=annotations_path,
+                    voice_overrides_path=voice_overrides_path,
+                    instrument_overrides_path=instrument_overrides_path,
+                )
+                pre_raw = json.loads(pre_file.read_text(encoding="utf-8"))
+                if (
+                    isinstance(pre_raw, dict)
+                    and pre_raw.get("signature") == expected_sig
+                    and isinstance(pre_raw.get("payload"), dict)
+                ):
+                    payload = pre_raw["payload"]
+                    if len(_CLUSTER_EXPLORE_CACHE) >= _CLUSTER_EXPLORE_CACHE_MAX:
+                        _CLUSTER_EXPLORE_CACHE.pop(next(iter(_CLUSTER_EXPLORE_CACHE)))
+                    _CLUSTER_EXPLORE_CACHE[cache_key] = payload
+                    return payload
+            except Exception:
+                pass
 
     # Build lookup of verified annotations so clustered dots reflect human verdicts
     verified_exact: dict[tuple[str, str, float, float], str] = {}
@@ -2107,3 +2307,30 @@ def train_gamaka_challenger_payload(
 def get_gamaka_ml_status_payload(ml_model_dir: Path) -> dict[str, Any]:
     """Return trained status, Champion-vs-Challenger evaluation report, and Top-25 uncertain queue."""
     return load_ml_status(ml_model_dir)
+
+
+def verify_or_retrain_bundle_model(bundle_dir: str | Path) -> bool:
+    """Verify bundled ``gamaka_challenger.pkl`` unpickles cleanly; retrain if pickle ABI differs."""
+    b_root = Path(bundle_dir)
+    b_cache = b_root / "cache"
+    b_data = b_root / "data"
+    m_dir = b_data / "models"
+    art = load_challenger_artifact(m_dir)
+    if art is not None and art.get("model") is not None:
+        try:
+            nf = len(art.get("feature_names") or ()) or 25
+            art["model"].predict_proba(np.zeros((1, nf), dtype=np.float64))
+            return True
+        except Exception:
+            pass
+    ann = b_data / "annotations.jsonl"
+    if ann.is_file() and b_cache.is_dir():
+        train_gamaka_challenger_payload(
+            b_cache,
+            annotations_path=ann,
+            ml_model_dir=m_dir,
+            voice_overrides_path=b_data / "voice_overrides.jsonl",
+            instrument_overrides_path=b_data / "instrument_overrides.jsonl",
+        )
+        return True
+    return False

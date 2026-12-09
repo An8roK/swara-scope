@@ -108,8 +108,9 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.7.0" in res.text
+    assert "v0.7.1" in res.text
     assert "3060" not in res.text
+    assert "publicDemoBadge" in res.text
     assert "classifierMlBtn" in res.text
     assert "mlTrainBtn" in res.text
     assert "mlUncertainQueueWrap" in res.text
@@ -1178,6 +1179,141 @@ def test_youtube_title_resolution_mocked_oembed_and_failure_fallback(
     assert failed["youtube_title"] is None
     assert failed["channel"] is None
     assert failed["title_source"] is None
+
+
+def test_public_demo_read_only_mode_and_mp3_stem_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify SWARASCOPE_PUBLIC_DEMO=1 blocks all write/GPU endpoints (403), serves read endpoints & MP3 stems."""
+    cache_root = tmp_path / "pub_cache"
+    data_root = tmp_path / "pub_data"
+    cache_root.mkdir(parents=True)
+    data_root.mkdir(parents=True)
+
+    store = CacheStore(cache_root)
+    run_key = compute_run_key({"fixture": "public_demo_mp3_test"})
+    duration_s = 12.0
+    times = np.arange(0.0, duration_s, 0.01, dtype=np.float64)
+    v_cents = np.full(times.size, np.nan, dtype=np.float64)
+    a_cents = np.full(times.size, np.nan, dtype=np.float64)
+    for k in range(10):
+        s_i = int((0.2 + k * 1.1) * 100)
+        e_i = s_i + 70
+        seg_t = times[s_i:e_i] - times[s_i]
+        v_cents[s_i:e_i] = 300.0 + (120.0 * np.sin(2.0 * np.pi * 5.0 * seg_t) if k % 2 == 0 else 0.0)
+        a_cents[s_i:e_i] = 700.0 + (300.0 * seg_t / 0.7 if k % 2 == 1 else 0.0)
+    v_voiced = np.isfinite(v_cents)
+    a_voiced = np.isfinite(a_cents)
+    vc = PitchCurve(
+        times_s=times,
+        f0_hz=np.where(v_voiced, FIXTURE_TONIC_HZ * np.power(2.0, np.nan_to_num(v_cents) / 1200.0), np.nan),
+        cents=v_cents,
+        voiced=v_voiced,
+        tonic_hz=FIXTURE_TONIC_HZ,
+    )
+    ac = PitchCurve(
+        times_s=times,
+        f0_hz=np.where(a_voiced, FIXTURE_TONIC_HZ * np.power(2.0, np.nan_to_num(a_cents) / 1200.0), np.nan),
+        cents=a_cents,
+        voiced=a_voiced,
+        tonic_hz=FIXTURE_TONIC_HZ,
+    )
+    store.save_pitch_curves(
+        run_key,
+        vc,
+        ac,
+        vocal_kinematics=compute_pitch_kinematics(times, v_cents, v_voiced),
+        violin_kinematics=compute_pitch_kinematics(times, a_cents, a_voiced),
+    )
+    store.save_metadata(
+        run_key,
+        {
+            "created_utc": "2026-12-08T00:00:00+00:00",
+            "source": {
+                "url": "https://www.youtube.com/watch?v=-MJ06Vu688k",
+                "start_s": 0.0,
+                "end_s": duration_s,
+                "duration_s": duration_s,
+                "sample_rate": 44100,
+            },
+            "tonic": {"tonic_hz": FIXTURE_TONIC_HZ, "note_name": "C#3", "kattai": "1.5 kattai (C#)", "confidence": 0.95},
+            "pitch_coverage": {"frames": int(times.size), "vocal_voiced_pct": 55.0, "violin_voiced_pct": 55.0},
+        },
+    )
+
+    # Write compact MP3 placeholder stems (MPEG-1 Layer III sync bytes) to verify .mp3 resolution & MIME headers
+    stems_dir = cache_root / run_key / "stems"
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    mp3_bytes = b"\xff\xfb\x90\x64" + (b"\x00" * 512)
+    for stem_name in ("mix", "vocal", "violin"):
+        (stems_dir / f"{stem_name}.mp3").write_bytes(mp3_bytes)
+
+    monkeypatch.setenv("SWARASCOPE_PUBLIC_DEMO", "1")
+    monkeypatch.setenv("SWARASCOPE_CACHE_DIR", str(cache_root))
+    monkeypatch.setenv("SWARASCOPE_DATA_DIR", str(data_root))
+
+    app = create_app()
+    client = TestClient(app)
+
+    # 1. GET /api/config reports public_demo=True and clip_count=1
+    cfg_res = client.get("/api/config")
+    assert cfg_res.status_code == 200
+    cfg = cfg_res.json()
+    assert cfg["public_demo"] is True
+    assert cfg["clip_count"] == 1
+    assert cfg["version"] == "0.7.1"
+
+    # 2. Every mutating / GPU / ingest endpoint returns 403
+    expected_msg = "Disabled in public read-only showcase"
+    mutating_calls = [
+        client.post("/api/analyze", json={"url": "https://www.youtube.com/watch?v=-MJ06Vu688k", "start": "00:00:00", "end": "00:00:10"}),
+        client.post(f"/api/clips/{run_key}/voice_override", json={"t_start": 0.2, "t_end": 0.8, "target_voice": "violin"}),
+        client.delete(f"/api/clips/{run_key}/voice_override"),
+        client.post(f"/api/clips/{run_key}/instruments", json={"lead_instrument": "vocal", "accompaniment_instrument": "flute"}),
+        client.post("/api/clips/refresh_titles"),
+        client.post(
+            "/api/annotations",
+            json={
+                "clip_id": run_key,
+                "voice": "vocal",
+                "start_s": 0.2,
+                "end_s": 0.8,
+                "tonic_hz": FIXTURE_TONIC_HZ,
+                "raga": "shanmukhapriya",
+                "predicted_primitive": "kampita",
+                "true_label": "kampita",
+                "status": "confirmed",
+            },
+        ),
+        client.post(
+            "/api/clusters/bulk_label",
+            json={"items": [{"clip_id": run_key, "voice": "vocal", "t_start": 0.2, "t_end": 0.8}], "label": "kampita"},
+        ),
+        client.post("/api/ml/train"),
+    ]
+    for resp in mutating_calls:
+        assert resp.status_code == 403, f"Expected 403 on {resp.request.method} {resp.request.url}, got {resp.status_code}"
+        assert resp.json()["detail"] == expected_msg
+
+    # 3. Read & interactive workbench endpoints remain 100% enabled
+    assert client.get("/api/clips").status_code == 200
+    an_res = client.get(f"/api/clips/{run_key}/analysis", params={"classifier": "ml"})
+    assert an_res.status_code == 200
+    assert an_res.json()["available_stems"] == ["mix", "vocal", "violin"]
+    assert client.get("/api/ml/status").status_code == 200
+    assert client.post("/api/clusters/explore", json={"method": "pca_ward", "n_clusters": 3}).status_code == 200
+
+    # 4. MP3 stem resolution serves audio/mpeg + Accept-Ranges: bytes (200 & 206)
+    mp3_res = client.get(f"/api/clips/{run_key}/audio", params={"stem": "mix"})
+    assert mp3_res.status_code == 200
+    assert mp3_res.headers["content-type"].startswith("audio/mpeg")
+    assert mp3_res.headers.get("accept-ranges") == "bytes"
+
+    mp3_range = client.get(f"/api/clips/{run_key}/audio/original", headers={"Range": "bytes=0-63"})
+    assert mp3_range.status_code == 206
+    assert mp3_range.headers["content-type"].startswith("audio/mpeg")
+    assert len(mp3_range.content) == 64
 
 
 def test_real_cached_slices_if_present() -> None:
