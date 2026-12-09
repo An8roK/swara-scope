@@ -53,7 +53,7 @@ from core.gamaka import (
 )
 from core.interplay import compute_interplay
 from core.motif_search import search_motifs
-from core.pitch import hz_to_note_and_kattai
+from core.pitch.tonic import hz_to_note_and_kattai
 from core.practice_eval import evaluate_practice_attempt
 from core.raga_analytics import compute_raga_profile
 from core.voice_attribution import (

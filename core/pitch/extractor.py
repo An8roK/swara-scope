@@ -14,8 +14,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.ingest.loader import resample_audio
-
 FCPE_SAMPLE_RATE = 16000
 FCPE_HOP_SIZE = 160  # 10 ms frame step at 16 kHz
 FCPE_DECODER_MODE = "local_argmax"
@@ -178,6 +176,8 @@ def _prepare_mono_16k(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     if arr.ndim > 1:
         arr = np.mean(arr, axis=1, dtype=np.float32)
     if sample_rate != FCPE_SAMPLE_RATE:
+        from core.ingest.loader import resample_audio
+
         arr = resample_audio(arr, sample_rate, FCPE_SAMPLE_RATE)
     return np.ascontiguousarray(arr, dtype=np.float32)
 

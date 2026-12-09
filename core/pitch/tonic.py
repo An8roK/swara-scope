@@ -15,8 +15,6 @@ import numpy as np
 from scipy.ndimage import median_filter
 from scipy.signal import stft
 
-from core.ingest.loader import resample_audio
-
 # Standard Carnatic kattai (shruthi / pitch) mapping anchored on A4 = 440 Hz.
 # Reference octave is octave 3 (C3 = 130.81 Hz .. B3 = 246.94 Hz), covering
 # standard male and female concert shrutis.
@@ -213,7 +211,12 @@ def detect_tonic(
         raise ValueError("Cannot detect tonic from silent or empty audio.")
 
     target_sr = 16000
-    mono_16k = resample_audio(mono, sample_rate, target_sr) if sample_rate != target_sr else mono
+    if sample_rate != target_sr:
+        from core.ingest.loader import resample_audio
+
+        mono_16k = resample_audio(mono, sample_rate, target_sr)
+    else:
+        mono_16k = mono
     mono_16k = mono_16k - np.mean(mono_16k)
 
     freqs, s_stat, s_mean = _compute_stationary_spectrum(mono_16k, sr=target_sr)

@@ -7,6 +7,7 @@ venv/
 .cache/
 data/
 models/
+.agent/
 tests/
 scripts/
 __pycache__/

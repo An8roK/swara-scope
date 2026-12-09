@@ -57,7 +57,6 @@ from app.youtube_meta import (
     resolve_youtube_metadata,
 )
 from core import __version__ as CORE_VERSION
-from core.cache import CacheStore, compute_file_sha256, compute_run_key
 from core.gamaka import (
     GAMAKA_REGISTRY,
     analyze_kampita,
@@ -799,6 +798,7 @@ def create_api_router(
         return summarize_annotations(resolved_annotations, clip_id=clip_id)
 
     def _run_pipeline_sync(job_id: str, req: AnalyzeClipRequest) -> None:
+        from core.cache import CacheStore, compute_file_sha256, compute_run_key
         from core.ingest import download_youtube_clip, load_wav, parse_timestamp_to_seconds
         from core.pitch import extract_dual_voice_pitch
         from core.separation import (

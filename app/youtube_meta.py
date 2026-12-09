@@ -17,8 +17,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from core.ingest.youtube import _resolve_yt_dlp_cmd
-
 _YT_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:v=|youtu\.be/|/embed/|/shorts/|/live/)([A-Za-z0-9_-]{11})"),
     re.compile(r"^([A-Za-z0-9_-]{11})$"),
@@ -71,6 +69,8 @@ def fetch_youtube_title_ytdlp(
     if not url or not str(url).strip():
         return None, None
     try:
+        from core.ingest.youtube import _resolve_yt_dlp_cmd
+
         cmd = [
             *_resolve_yt_dlp_cmd(),
             "--no-playlist",
