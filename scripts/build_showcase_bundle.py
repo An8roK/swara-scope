@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.analysis import (
+    PREBUILT_INSTRUMENT_SCOPES,
     _collect_clip_gamaka_spans,
     compute_cluster_explore_payload,
     compute_prebuilt_cluster_signature,
@@ -168,7 +169,8 @@ def build_showcase_bundle(
             if mf.is_file():
                 shutil.copy2(mf, dst_models / fname)
 
-    # Step 4: Pre-bake default UMAP + HDBSCAN explorer payloads ("all" & "pitch_only")
+    # Step 4: Pre-bake default UMAP + HDBSCAN explorer payloads across both feature spaces
+    # and all 5 instrument scopes ("all", "vocal", "violin", "veena", "flute") -> 10 files total
     prebuilt_dir = bundle_data / "prebuilt_clusters"
     prebuilt_dir.mkdir(parents=True, exist_ok=True)
     b_ann = bundle_data / "annotations.jsonl"
@@ -181,45 +183,51 @@ def build_showcase_bundle(
     target_ids = [c["clip_id"] for c in bundle_clips]
     prebuilt_stats: dict[str, Any] = {}
     for fs in ("all", "pitch_only"):
-        ts = time.perf_counter()
-        payload = compute_cluster_explore_payload(
-            bundle_cache,
-            method="umap_hdbscan",
-            feature_space=fs,
-            min_cluster_size=25,
-            n_clusters=10,
-            auto_reattribute=True,
-            annotations_path=b_ann if b_ann.is_file() else None,
-            voice_overrides_path=b_vov if b_vov.is_file() else None,
-            instrument_overrides_path=b_iov if b_iov.is_file() else None,
-            prebuilt_clusters_dir=None,
-        )
-        sig = compute_prebuilt_cluster_signature(
-            target_ids,
-            method="umap_hdbscan",
-            feature_space=fs,
-            min_cluster_size=25,
-            auto_reattribute=True,
-            annotations_path=b_ann if b_ann.is_file() else None,
-            voice_overrides_path=b_vov if b_vov.is_file() else None,
-            instrument_overrides_path=b_iov if b_iov.is_file() else None,
-        )
-        out_file = prebuilt_dir / prebuilt_cluster_filename(fs)
-        out_file.write_text(
-            json.dumps({"signature": sig, "payload": payload}, separators=(",", ":"), allow_nan=False),
-            encoding="utf-8",
-        )
-        prebuilt_stats[fs] = {
-            "clusters": payload["n_clusters"],
-            "spans": payload["n_spans"],
-            "size_kb": round(out_file.stat().st_size / 1024.0, 1),
-            "build_sec": round(time.perf_counter() - ts, 2),
-        }
-        print(
-            f"  Pre-baked UMAP ({fs}): {payload['n_clusters']} clusters, "
-            f"{payload['n_spans']} spans -> {out_file.name} ({prebuilt_stats[fs]['size_kb']} KB)",
-            flush=True,
-        )
+        for scope in PREBUILT_INSTRUMENT_SCOPES:
+            ts = time.perf_counter()
+            inst_arg = None if scope == "all" else [scope]
+            payload = compute_cluster_explore_payload(
+                bundle_cache,
+                method="umap_hdbscan",
+                feature_space=fs,
+                instruments=inst_arg,
+                min_cluster_size=25,
+                n_clusters=10,
+                auto_reattribute=True,
+                annotations_path=b_ann if b_ann.is_file() else None,
+                voice_overrides_path=b_vov if b_vov.is_file() else None,
+                instrument_overrides_path=b_iov if b_iov.is_file() else None,
+                prebuilt_clusters_dir=None,
+                public_demo=False,
+            )
+            sig = compute_prebuilt_cluster_signature(
+                target_ids,
+                method="umap_hdbscan",
+                feature_space=fs,
+                scope=scope,
+                min_cluster_size=25,
+                auto_reattribute=True,
+                annotations_path=b_ann if b_ann.is_file() else None,
+                voice_overrides_path=b_vov if b_vov.is_file() else None,
+                instrument_overrides_path=b_iov if b_iov.is_file() else None,
+            )
+            out_file = prebuilt_dir / prebuilt_cluster_filename(fs, scope)
+            out_file.write_text(
+                json.dumps({"signature": sig, "payload": payload}, separators=(",", ":"), allow_nan=False),
+                encoding="utf-8",
+            )
+            key = f"{fs}:{scope}"
+            prebuilt_stats[key] = {
+                "clusters": payload["n_clusters"],
+                "spans": payload["n_spans"],
+                "size_kb": round(out_file.stat().st_size / 1024.0, 1),
+                "build_sec": round(time.perf_counter() - ts, 2),
+            }
+            print(
+                f"  Pre-baked UMAP ({fs} / {scope}): {payload['n_clusters']} clusters, "
+                f"{payload['n_spans']} spans -> {out_file.name} ({prebuilt_stats[key]['size_kb']} KB)",
+                flush=True,
+            )
 
     raw_mb = _dir_size_bytes(src_cache) / (1024.0 * 1024.0)
     bundle_mb = _dir_size_bytes(out_dir) / (1024.0 * 1024.0)

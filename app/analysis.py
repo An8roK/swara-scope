@@ -21,6 +21,7 @@ import soundfile as sf
 from scipy.ndimage import gaussian_filter1d
 
 from app.annotations import load_latest_annotations
+from app.config import env_flag
 from app.instrument_overrides import load_instrument_override
 from app.ml.cluster_engine import VALID_CLUSTER_METHODS, run_gamaka_clustering
 from app.ml.gamaka_classifier import (
@@ -63,6 +64,8 @@ from core.voice_attribution import (
 )
 
 PRACTICE_STEM_ORDER: tuple[str, ...] = ("mix", "vocal", "violin", "drone")
+PREBUILT_INSTRUMENT_SCOPES: tuple[str, ...] = ("all", "vocal", "violin", "veena", "flute")
+_FULL_INSTRUMENT_SET: frozenset[str] = frozenset({"vocal", "violin", "veena", "flute"})
 SUPPORTED_AUDIO_EXTS: tuple[str, ...] = (".flac", ".mp3", ".ogg", ".wav")
 AUDIO_MEDIA_TYPES: dict[str, str] = {
     ".flac": "audio/flac",
@@ -764,12 +767,16 @@ def _read_disk_attributed_cache(
     cache_path: Path,
     expected_signature: str,
     expected_len: int,
+    *,
+    trust_immutable: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]] | None:
     if not cache_path.is_file():
         return None
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("signature") != expected_signature:
+        if not isinstance(raw, dict):
+            return None
+        if not trust_immutable and raw.get("signature") != expected_signature:
             return None
         voc_list = raw.get("vocal_cents")
         vln_list = raw.get("violin_cents")
@@ -844,7 +851,12 @@ def _get_cached_voice_attribution(
         track_roles=track_roles,
     )
     disk_path = cache_dir / clip_id / "attributed_cache.json"
-    disk_hit = _read_disk_attributed_cache(disk_path, disk_sig, int(vocal_cents_base.size))
+    disk_hit = _read_disk_attributed_cache(
+        disk_path,
+        disk_sig,
+        int(vocal_cents_base.size),
+        trust_immutable=env_flag("SWARASCOPE_PUBLIC_DEMO", False),
+    )
     if disk_hit is not None:
         if len(_VOICE_ATTRIBUTION_CACHE) >= _VOICE_ATTRIBUTION_CACHE_MAX:
             _VOICE_ATTRIBUTION_CACHE.pop(next(iter(_VOICE_ATTRIBUTION_CACHE)))
@@ -1889,12 +1901,19 @@ def _compute_span_cache_signature(
     ).hexdigest()
 
 
-def _read_disk_spans_cache(cache_path: Path, expected_signature: str) -> list[dict[str, Any]] | None:
+def _read_disk_spans_cache(
+    cache_path: Path,
+    expected_signature: str,
+    *,
+    trust_immutable: bool = False,
+) -> list[dict[str, Any]] | None:
     if not cache_path.is_file():
         return None
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("signature") != expected_signature:
+        if not isinstance(raw, dict):
+            return None
+        if not trust_immutable and raw.get("signature") != expected_signature:
             return None
         spans = raw.get("spans")
         if isinstance(spans, list):
@@ -1969,7 +1988,11 @@ def _collect_clip_gamaka_spans(
         overrides_sig=overrides_sig,
     )
     disk_cache_path = run_dir / "spans_cache.json"
-    disk_spans = _read_disk_spans_cache(disk_cache_path, disk_sig)
+    disk_spans = _read_disk_spans_cache(
+        disk_cache_path,
+        disk_sig,
+        trust_immutable=env_flag("SWARASCOPE_PUBLIC_DEMO", False),
+    )
     if disk_spans is not None:
         if len(_CLIP_SPANS_CACHE) >= _CLIP_SPANS_CACHE_MAX:
             _CLIP_SPANS_CACHE.pop(next(iter(_CLIP_SPANS_CACHE)))
@@ -2073,10 +2096,41 @@ def _collect_clip_gamaka_spans(
     return records
 
 
-def prebuilt_cluster_filename(feature_space: str) -> str:
+def normalize_cluster_instruments(
+    instruments: list[str] | None,
+) -> tuple[tuple[str, ...] | None, str | None]:
+    """Normalize instrument filter into ``(inst_filter_tuple_or_None, prebuilt_scope_or_None)``.
+
+    ``None``, ``[]``, ``["all"]``, or the full 4-instrument set normalize to ``(None, "all")``.
+    A single canonical instrument (``vocal``, ``violin``, ``veena``, ``flute``) normalizes to
+    ``((inst,), inst)``.
+    """
+    if instruments is None:
+        return None, "all"
+    cleaned = sorted({str(x).strip().lower() for x in instruments if str(x).strip()})
+    if not cleaned or "all" in cleaned or _FULL_INSTRUMENT_SET.issubset(set(cleaned)):
+        return None, "all"
+    if len(cleaned) == 1 and cleaned[0] in PREBUILT_INSTRUMENT_SCOPES:
+        return (cleaned[0],), cleaned[0]
+    return tuple(cleaned), None
+
+
+def prebuilt_cluster_filename(feature_space: str, scope: str = "all") -> str:
     """Canonical filename for pre-baked default UMAP explorer payloads."""
     fs = str(feature_space).strip().lower()
-    return f"umap_default_{fs}.json"
+    sc = str(scope).strip().lower() or "all"
+    return f"umap_{fs}_{sc}.json"
+
+
+def _text_normalized_hash(path: Path | None) -> str:
+    """Line-ending-normalized SHA-256 for text JSONL files (immune to Windows CRLF vs Linux LF)."""
+    if path is None or not path.is_file():
+        return ""
+    try:
+        norm_bytes = path.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8")
+        return hashlib.sha256(norm_bytes).hexdigest()[:24]
+    except Exception:
+        return _file_content_hash(path)
 
 
 def compute_prebuilt_cluster_signature(
@@ -2084,6 +2138,7 @@ def compute_prebuilt_cluster_signature(
     *,
     method: str,
     feature_space: str,
+    scope: str = "all",
     min_cluster_size: int,
     auto_reattribute: bool,
     annotations_path: Path | None,
@@ -2096,15 +2151,49 @@ def compute_prebuilt_cluster_signature(
         "clip_ids": sorted(target_ids),
         "method": str(method),
         "feature_space": str(feature_space),
+        "scope": str(scope),
         "min_cluster_size": int(min_cluster_size),
         "auto_reattribute": bool(auto_reattribute),
-        "annotations_hash": _file_content_hash(annotations_path),
-        "voice_overrides_hash": _file_content_hash(voice_overrides_path),
-        "instrument_overrides_hash": _file_content_hash(instrument_overrides_path),
+        "annotations_hash": _text_normalized_hash(annotations_path),
+        "voice_overrides_hash": _text_normalized_hash(voice_overrides_path),
+        "instrument_overrides_hash": _text_normalized_hash(instrument_overrides_path),
     }
     return hashlib.sha256(
         json.dumps(sig_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).hexdigest()
+
+
+def _load_prebuilt_cluster_payload(
+    prebuilt_clusters_dir: Path,
+    *,
+    feature_space: str,
+    scope: str,
+    expected_sig: str | None,
+    trust_immutable: bool,
+) -> dict[str, Any] | None:
+    candidates = [prebuilt_clusters_dir / prebuilt_cluster_filename(feature_space, scope)]
+    if scope == "all":
+        candidates.append(prebuilt_clusters_dir / f"umap_default_{feature_space}.json")
+
+    for pre_file in candidates:
+        if not pre_file.is_file():
+            continue
+        try:
+            pre_raw = json.loads(pre_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(pre_raw, dict):
+            continue
+        if not trust_immutable and expected_sig is not None and pre_raw.get("signature") != expected_sig:
+            continue
+        payload = pre_raw.get("payload")
+        if (
+            isinstance(payload, dict)
+            and isinstance(payload.get("clusters"), list)
+            and isinstance(payload.get("points"), list)
+        ):
+            return payload
+    return None
 
 
 def compute_cluster_explore_payload(
@@ -2121,6 +2210,7 @@ def compute_cluster_explore_payload(
     voice_overrides_path: Path | None = None,
     instrument_overrides_path: Path | None = None,
     prebuilt_clusters_dir: Path | None = None,
+    public_demo: bool | None = None,
 ) -> dict[str, Any]:
     """Pool 25-feature gamaka spans across cached clips and cluster via UMAP+HDBSCAN or PCA+Ward."""
     method_norm = str(method).strip().lower()
@@ -2136,23 +2226,23 @@ def compute_cluster_explore_payload(
 
     eff_min_cs = max(5, min(200, int(min_cluster_size)))
     eff_k = max(2, min(24, int(n_clusters)))
+    is_public = env_flag("SWARASCOPE_PUBLIC_DEMO", False) if public_demo is None else bool(public_demo)
 
     all_clips = list_cached_clips(cache_dir, instrument_overrides_path=instrument_overrides_path)
     available_ids = [c["clip_id"] for c in all_clips]
-    if clip_ids is not None:
+    has_custom_clip_ids = clip_ids is not None and len(clip_ids) > 0
+    if has_custom_clip_ids:
         avail_set = set(available_ids)
         target_ids = [cid for cid in clip_ids if cid in avail_set]
+        if set(target_ids) == set(available_ids):
+            has_custom_clip_ids = False
     else:
         target_ids = available_ids
 
     if not target_ids:
         raise ValueError("No valid cached clips found for clustering.")
 
-    inst_filter: tuple[str, ...] | None = None
-    if instruments is not None:
-        cleaned = sorted({str(x).strip().lower() for x in instruments if str(x).strip()})
-        if cleaned and "all" not in cleaned:
-            inst_filter = tuple(cleaned)
+    inst_filter, prebuilt_scope = normalize_cluster_instruments(instruments)
 
     def _mtime(p: Path | None) -> int:
         return p.stat().st_mtime_ns if (p is not None and p.is_file()) else 0
@@ -2178,43 +2268,46 @@ def compute_cluster_explore_payload(
     if cached is not None:
         return cached
 
-    # Fast path: hydrate pre-baked default UMAP explorer JSON (instant Cloud Run cold render)
-    is_default_umap = (
+    # Fast path: hydrate pre-baked default UMAP explorer JSON (instant Cloud Run cold render).
+    # In SWARASCOPE_PUBLIC_DEMO=1 (immutable showcase bundle), serve matching pre-baked files
+    # unconditionally without rejecting on mtime_ns or OS-dependent signature drift.
+    can_use_prebuilt = (
         prebuilt_clusters_dir is not None
         and method_norm == "umap_hdbscan"
-        and clip_ids is None
-        and inst_filter is None
+        and not has_custom_clip_ids
+        and prebuilt_scope is not None
         and eff_min_cs == 25
         and bool(auto_reattribute)
         and fs_norm in {"all", "pitch_only"}
     )
-    if is_default_umap:
-        pre_file = prebuilt_clusters_dir / prebuilt_cluster_filename(fs_norm)
-        if pre_file.is_file():
-            try:
-                expected_sig = compute_prebuilt_cluster_signature(
-                    target_ids,
-                    method=method_norm,
-                    feature_space=fs_norm,
-                    min_cluster_size=eff_min_cs,
-                    auto_reattribute=bool(auto_reattribute),
-                    annotations_path=annotations_path,
-                    voice_overrides_path=voice_overrides_path,
-                    instrument_overrides_path=instrument_overrides_path,
-                )
-                pre_raw = json.loads(pre_file.read_text(encoding="utf-8"))
-                if (
-                    isinstance(pre_raw, dict)
-                    and pre_raw.get("signature") == expected_sig
-                    and isinstance(pre_raw.get("payload"), dict)
-                ):
-                    payload = pre_raw["payload"]
-                    if len(_CLUSTER_EXPLORE_CACHE) >= _CLUSTER_EXPLORE_CACHE_MAX:
-                        _CLUSTER_EXPLORE_CACHE.pop(next(iter(_CLUSTER_EXPLORE_CACHE)))
-                    _CLUSTER_EXPLORE_CACHE[cache_key] = payload
-                    return payload
-            except Exception:
-                pass
+    if can_use_prebuilt:
+        expected_sig = (
+            None
+            if is_public
+            else compute_prebuilt_cluster_signature(
+                target_ids,
+                method=method_norm,
+                feature_space=fs_norm,
+                scope=prebuilt_scope,
+                min_cluster_size=eff_min_cs,
+                auto_reattribute=bool(auto_reattribute),
+                annotations_path=annotations_path,
+                voice_overrides_path=voice_overrides_path,
+                instrument_overrides_path=instrument_overrides_path,
+            )
+        )
+        pre_payload = _load_prebuilt_cluster_payload(
+            prebuilt_clusters_dir,
+            feature_space=fs_norm,
+            scope=prebuilt_scope,
+            expected_sig=expected_sig,
+            trust_immutable=is_public,
+        )
+        if pre_payload is not None:
+            if len(_CLUSTER_EXPLORE_CACHE) >= _CLUSTER_EXPLORE_CACHE_MAX:
+                _CLUSTER_EXPLORE_CACHE.pop(next(iter(_CLUSTER_EXPLORE_CACHE)))
+            _CLUSTER_EXPLORE_CACHE[cache_key] = pre_payload
+            return pre_payload
 
     # Build lookup of verified annotations so clustered dots reflect human verdicts
     verified_exact: dict[tuple[str, str, float, float], str] = {}
@@ -2334,3 +2427,44 @@ def verify_or_retrain_bundle_model(bundle_dir: str | Path) -> bool:
         )
         return True
     return False
+
+
+def verify_prebuilt_clusters_latency(
+    bundle_dir: str | Path,
+    *,
+    max_seconds: float = 2.0,
+) -> dict[str, float]:
+    """Build-time gate: verify pre-baked UMAP explorer lookups hydrate in < max_seconds under public_demo."""
+    import time
+
+    b_root = Path(bundle_dir)
+    b_cache = b_root / "cache"
+    b_data = b_root / "data"
+    prebuilt_dir = b_data / "prebuilt_clusters"
+    timings: dict[str, float] = {}
+
+    for fs, inst in (("all", None), ("pitch_only", ["vocal"])):
+        _CLUSTER_EXPLORE_CACHE.clear()
+        t0 = time.perf_counter()
+        payload = compute_cluster_explore_payload(
+            b_cache,
+            method="umap_hdbscan",
+            feature_space=fs,
+            instruments=inst,
+            min_cluster_size=25,
+            auto_reattribute=True,
+            annotations_path=b_data / "annotations.jsonl",
+            voice_overrides_path=b_data / "voice_overrides.jsonl",
+            instrument_overrides_path=b_data / "instrument_overrides.jsonl",
+            prebuilt_clusters_dir=prebuilt_dir,
+            public_demo=True,
+        )
+        dt = time.perf_counter() - t0
+        label = f"{fs}:{inst[0] if inst else 'all'}"
+        timings[label] = round(dt, 4)
+        if not payload.get("points") or dt >= max_seconds:
+            raise RuntimeError(
+                f"Pre-baked cluster gate failed for {label}: elapsed={dt:.2f}s (limit={max_seconds:.2f}s, "
+                f"points={len(payload.get('points') or [])})"
+            )
+    return timings

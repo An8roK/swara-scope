@@ -1315,6 +1315,69 @@ def test_public_demo_read_only_mode_and_mp3_stem_streaming(
     assert mp3_range.headers["content-type"].startswith("audio/mpeg")
     assert len(mp3_range.content) == 64
 
+    # 5. Pre-baked UMAP lookup in SWARASCOPE_PUBLIC_DEMO=1 succeeds unconditionally even after
+    #    mutating file mtimes, using a stale cross-OS signature, or passing [] / full instrument list
+    import os
+    from app import analysis as app_analysis
+
+    prebuilt_dir = data_root / "prebuilt_clusters"
+    prebuilt_dir.mkdir(parents=True, exist_ok=True)
+    stub_payload_all = {
+        "method": "umap_hdbscan",
+        "effective_method": "umap_hdbscan",
+        "n_clips": 1,
+        "n_spans": 2,
+        "n_clusters": 1,
+        "noise_pct": 0.0,
+        "silhouette_score": 0.72,
+        "axis_info": {"type": "umap", "feature_space": "all", "n_features_used": 25},
+        "clusters": [{"cluster_id": 0, "is_noise": False, "size": 2}],
+        "points": [{"id": 0, "clip_id": run_key, "instrument": "vocal", "x": 0.1, "y": 0.2, "cluster_id": 0}],
+    }
+    stub_payload_po_voc = {
+        **stub_payload_all,
+        "axis_info": {"type": "umap", "feature_space": "pitch_only", "n_features_used": 19},
+    }
+    (prebuilt_dir / "umap_all_all.json").write_text(
+        json.dumps({"signature": "stale_windows_sig_all", "payload": stub_payload_all}),
+        encoding="utf-8",
+    )
+    (prebuilt_dir / "umap_pitch_only_vocal.json").write_text(
+        json.dumps({"signature": "stale_windows_sig_voc", "payload": stub_payload_po_voc}),
+        encoding="utf-8",
+    )
+
+    # Touch parquet mtime to simulate Docker COPY timestamp shift
+    pq_file = cache_root / run_key / "pitch_curves.parquet"
+    future_ts = pq_file.stat().st_mtime + 3600.0
+    os.utime(pq_file, (future_ts, future_ts))
+    app_analysis._CLUSTER_EXPLORE_CACHE.clear()
+
+    # Guard: fail immediately if live UMAP clustering gets invoked instead of pre-baked cache
+    def _fail_if_live_cluster(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Pre-baked cluster lookup missed and fell back to live UMAP!")
+
+    monkeypatch.setattr(app_analysis, "run_gamaka_clustering", _fail_if_live_cluster)
+
+    for body in (
+        {"method": "umap_hdbscan", "feature_space": "all", "instruments": None, "min_cluster_size": 25},
+        {"method": "umap_hdbscan", "feature_space": "all", "instruments": [], "clip_ids": [], "min_cluster_size": 25},
+        {"method": "umap_hdbscan", "feature_space": "all", "instruments": ["vocal", "violin", "veena", "flute"], "min_cluster_size": 25},
+    ):
+        app_analysis._CLUSTER_EXPLORE_CACHE.clear()
+        r_pre = client.post("/api/clusters/explore", json=body)
+        assert r_pre.status_code == 200
+        assert r_pre.json()["axis_info"]["feature_space"] == "all"
+        assert r_pre.json()["silhouette_score"] == 0.72
+
+    app_analysis._CLUSTER_EXPLORE_CACHE.clear()
+    r_po_voc = client.post(
+        "/api/clusters/explore",
+        json={"method": "umap_hdbscan", "feature_space": "pitch_only", "instruments": ["vocal"], "min_cluster_size": 25},
+    )
+    assert r_po_voc.status_code == 200
+    assert r_po_voc.json()["axis_info"]["feature_space"] == "pitch_only"
+
 
 def test_real_cached_slices_if_present() -> None:
     """When local .cache/ contains the benchmarked Shanmukhapriya slices, verify live endpoints against them."""

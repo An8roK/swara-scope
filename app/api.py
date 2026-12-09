@@ -694,6 +694,7 @@ def create_api_router(
                 voice_overrides_path=resolved_voice_overrides,
                 instrument_overrides_path=resolved_instrument_overrides,
                 prebuilt_clusters_dir=resolved_prebuilt,
+                public_demo=is_public_demo,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

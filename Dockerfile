@@ -23,9 +23,9 @@ COPY core /app/core
 COPY app /app/app
 COPY deploy_bundle /app/deploy_bundle
 
-# Build-time ABI check: verify gamaka_challenger.pkl unpickles & predicts cleanly under container
-# scikit-learn; if pickle ABI differs, retrain cleanly from bundled annotations.jsonl + cache.
-RUN python -c "from app.analysis import verify_or_retrain_bundle_model; print('Challenger verified:', verify_or_retrain_bundle_model('/app/deploy_bundle'))"
+# Build-time ABI & latency gate: verify gamaka_challenger.pkl unpickles/predicts cleanly AND
+# confirm pre-baked UMAP explorer caches hydrate in < 2.0 s under SWARASCOPE_PUBLIC_DEMO=1.
+RUN python -c "from app.analysis import verify_or_retrain_bundle_model, verify_prebuilt_clusters_latency; print('Challenger verified:', verify_or_retrain_bundle_model('/app/deploy_bundle')); print('Prebuilt UMAP gate (s):', verify_prebuilt_clusters_latency('/app/deploy_bundle', max_seconds=2.0))"
 
 EXPOSE 8080
 
