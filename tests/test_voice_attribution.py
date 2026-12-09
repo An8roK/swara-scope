@@ -7,7 +7,11 @@ import json
 import numpy as np
 import pytest
 
-from core.voice_attribution import reattribute_violin_bleed
+from core.voice_attribution import (
+    infer_track_roles_from_title,
+    reattribute_violin_bleed,
+    route_clip_instruments,
+)
 
 SR = 22050
 HOP_MS = 10.0
@@ -232,3 +236,216 @@ def test_short_or_unvoiced_inputs_return_safe_unchanged() -> None:
     np.testing.assert_allclose(res_short.vocal_cents, short_voc, equal_nan=True)
     np.testing.assert_allclose(res_short.violin_cents, short_vln, equal_nan=True)
     json.dumps(res_short.report.to_dict(), allow_nan=False)
+
+
+def _synth_plucked_veena_phrase(n_samples: int, sr: int, f0_hz: float) -> np.ndarray:
+    """Synthesize a plucked Veena tone with sharp attack and -18 dB/s exponential decay."""
+    t = np.arange(n_samples, dtype=np.float64) / float(sr)
+    sig = np.zeros(n_samples, dtype=np.float64)
+    nyq = 0.48 * sr
+    # Warm plucked-string harmonics (moderate rolloff above ~1.4 kHz)
+    for k, amp in ((1, 1.0), (2, 0.65), (3, 0.35), (4, 0.16), (5, 0.08)):
+        freq = k * f0_hz
+        if freq < min(1800.0, nyq):
+            sig += amp * np.sin(2.0 * np.pi * freq * t + 0.2 * k)
+    # Sharp 8 ms attack + -18 dB/s exponential decay (10^(-18*t/20))
+    attack = max(1, int(0.008 * sr))
+    env = np.power(10.0, (-18.0 * t) / 20.0)
+    env[:attack] *= np.linspace(0.0, 1.0, attack)
+    sig *= env
+    peak = float(np.max(np.abs(sig)))
+    if peak > 1e-8:
+        sig = 0.55 * (sig / peak)
+    return sig.astype(np.float32)
+
+
+def _synth_pure_flute_phrase(n_samples: int, sr: int, f0_hz: float) -> np.ndarray:
+    """Synthesize a fundamental-dominated Carnatic flute (venu) tone."""
+    t = np.arange(n_samples, dtype=np.float64) / float(sr)
+    sig = 1.0 * np.sin(2.0 * np.pi * f0_hz * t) + 0.12 * np.sin(2.0 * np.pi * (2.0 * f0_hz) * t)
+    fade = min(int(0.02 * sr), n_samples // 4)
+    if fade > 1:
+        env = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade)))
+        sig[:fade] *= env
+        sig[-fade:] *= env[::-1]
+    sig *= 0.45 / max(1e-8, float(np.max(np.abs(sig))))
+    return sig.astype(np.float32)
+
+
+def test_veena_vs_violin_duet_routes_plucked_phrases_to_lead() -> None:
+    duration_s = 10.0
+    n_samples = int(round(duration_s * SR))
+    vln_audio = np.zeros(n_samples, dtype=np.float32)
+    hop_s = HOP_MS / 1000.0
+    n_frames = int(round(duration_s / hop_s))
+    times = np.arange(n_frames, dtype=np.float64) * hop_s
+
+    # Both Veena and Violin land in violin_cents (vocal_cents all NaN, mimicking BS-Roformer)
+    vocal_cents = np.full(n_frames, np.nan, dtype=np.float64)
+    violin_cents = np.full(n_frames, np.nan, dtype=np.float64)
+
+    phrases = [
+        (0.4, 1.5, 180.0, "veena"),
+        (1.9, 3.0, 310.0, "violin"),
+        (3.4, 4.5, 200.0, "veena"),
+        (4.9, 6.0, 340.0, "violin"),
+        (6.4, 7.5, 190.0, "veena"),
+        (7.9, 9.0, 325.0, "violin"),
+    ]
+    for t0, t1, f0_hz, kind in phrases:
+        s0, s1 = int(round(t0 * SR)), int(round(t1 * SR))
+        if kind == "veena":
+            vln_audio[s0:s1] += _synth_plucked_veena_phrase(s1 - s0, SR, f0_hz)
+        else:
+            vln_audio[s0:s1] += _synth_harmonic_phrase(s1 - s0, SR, f0_hz, mode="violin_bright")
+        mask = (times >= t0) & (times <= t1)
+        violin_cents[mask] = 1200.0 * np.log2(f0_hz / TONIC_HZ)
+
+    res = route_clip_instruments(
+        vocal_cents,
+        violin_cents,
+        None,
+        vln_audio,
+        SR,
+        TONIC_HZ,
+        lead_instrument="veena",
+        accompaniment_instrument="violin",
+        hop_ms=HOP_MS,
+    )
+
+    assert res.report.mode == "veena_violin_duet"
+    assert res.report.applied is True
+    assert res.report.phrases_reattributed == 3
+    assert res.report.delta_decay_slope_db_per_s is not None and res.report.delta_decay_slope_db_per_s >= 3.0
+    assert res.report.vocal_voiced_pct_after > 25.0
+    assert res.report.violin_voiced_pct_after < res.report.violin_voiced_pct_before
+
+    for t0, t1, _, kind in phrases:
+        mid = (times >= t0 + 0.08) & (times <= t1 - 0.08)
+        if kind == "veena":
+            assert np.all(np.isfinite(res.vocal_cents[mid]))
+            assert np.all(np.isnan(res.violin_cents[mid]))
+        else:
+            assert np.all(np.isnan(res.vocal_cents[mid]))
+            assert np.all(np.isfinite(res.violin_cents[mid]))
+
+    json.dumps(res.report.to_dict(), allow_nan=False)
+
+
+def test_flute_vs_violin_duet_routes_fundamental_phrases_to_lead() -> None:
+    duration_s = 10.0
+    n_samples = int(round(duration_s * SR))
+    voc_audio = np.zeros(n_samples, dtype=np.float32)
+    vln_audio = np.zeros(n_samples, dtype=np.float32)
+    hop_s = HOP_MS / 1000.0
+    n_frames = int(round(duration_s / hop_s))
+    times = np.arange(n_frames, dtype=np.float64) * hop_s
+
+    vocal_cents = np.full(n_frames, np.nan, dtype=np.float64)
+    violin_cents = np.full(n_frames, np.nan, dtype=np.float64)
+
+    # Scatter Flute and Violin phrases inconsistently across both stems
+    phrases = [
+        (0.4, 1.5, 440.0, "flute", "violin"),   # misrouted flute -> must move to Lead
+        (1.9, 3.0, 320.0, "violin", "vocal"),   # misrouted violin -> must move to Accomp
+        (3.4, 4.5, 490.0, "flute", "vocal"),    # already in Lead
+        (4.9, 6.0, 350.0, "violin", "violin"),  # already in Accomp
+        (6.4, 7.5, 460.0, "flute", "violin"),   # misrouted flute -> must move to Lead
+        (7.9, 9.0, 330.0, "violin", "vocal"),   # misrouted violin -> must move to Accomp
+    ]
+    for t0, t1, f0_hz, kind, init_stem in phrases:
+        s0, s1 = int(round(t0 * SR)), int(round(t1 * SR))
+        sig = (
+            _synth_pure_flute_phrase(s1 - s0, SR, f0_hz)
+            if kind == "flute"
+            else _synth_harmonic_phrase(s1 - s0, SR, f0_hz, mode="violin_bright")
+        )
+        mask = (times >= t0) & (times <= t1)
+        c_val = 1200.0 * np.log2(f0_hz / TONIC_HZ)
+        if init_stem == "vocal":
+            voc_audio[s0:s1] += sig
+            vocal_cents[mask] = c_val
+        else:
+            vln_audio[s0:s1] += sig
+            violin_cents[mask] = c_val
+
+    res = route_clip_instruments(
+        vocal_cents,
+        violin_cents,
+        voc_audio,
+        vln_audio,
+        SR,
+        TONIC_HZ,
+        lead_instrument="flute",
+        accompaniment_instrument="violin",
+        hop_ms=HOP_MS,
+    )
+
+    assert res.report.mode == "flute_violin_duet"
+    assert res.report.applied is True
+    assert res.report.phrases_reattributed == 4
+    assert res.report.delta_upper_harm_db is not None and res.report.delta_upper_harm_db >= 4.0
+
+    for t0, t1, _, kind, _ in phrases:
+        mid = (times >= t0 + 0.08) & (times <= t1 - 0.08)
+        if kind == "flute":
+            assert np.all(np.isfinite(res.vocal_cents[mid]))
+            assert np.all(np.isnan(res.violin_cents[mid]))
+        else:
+            assert np.all(np.isnan(res.vocal_cents[mid]))
+            assert np.all(np.isfinite(res.violin_cents[mid]))
+
+    json.dumps(res.report.to_dict(), allow_nan=False)
+
+
+def test_solo_instrumental_promotes_to_lead() -> None:
+    n_frames = 400
+    vocal_cents = np.full(n_frames, np.nan, dtype=np.float64)
+    violin_cents = np.full(n_frames, np.nan, dtype=np.float64)
+    violin_cents[50:320] = 700.0
+
+    res = route_clip_instruments(
+        vocal_cents,
+        violin_cents,
+        None,
+        None,
+        SR,
+        TONIC_HZ,
+        lead_instrument="veena",
+        accompaniment_instrument="none",
+        hop_ms=HOP_MS,
+    )
+    assert res.report.mode == "solo_lead_promote"
+    assert res.report.applied is True
+    assert np.all(np.isfinite(res.vocal_cents[50:320]))
+    assert np.all(np.isnan(res.violin_cents))
+    json.dumps(res.report.to_dict(), allow_nan=False)
+
+
+def test_infer_track_roles_from_title() -> None:
+    r_veena_duet = infer_track_roles_from_title(
+        "Anandabhairavi | Featuring C Charulatha (veena) and Madan Mohan (Violin) | MadRasana Duet"
+    )
+    assert r_veena_duet.lead_instrument == "veena"
+    assert r_veena_duet.accompaniment_instrument == "violin"
+    assert r_veena_duet.lead_label == "Veena"
+    assert r_veena_duet.inferred_from == "title"
+
+    r_veena_solo = infer_track_roles_from_title("Jayanthi Kumaresh — Saraswati Veena Solo in Kalyani")
+    assert r_veena_solo.lead_instrument == "veena"
+    assert r_veena_solo.accompaniment_instrument == "none"
+
+    r_flute = infer_track_roles_from_title("Shashank Subramanyam — Carnatic Flute Concert with Violin")
+    assert r_flute.lead_instrument == "flute"
+    assert r_flute.accompaniment_instrument == "violin"
+    assert r_flute.lead_label == "Flute"
+
+    r_vln_solo = infer_track_roles_from_title("Lalgudi Jayaraman — Violin Solo in Bhairavi")
+    assert r_vln_solo.lead_instrument == "violin"
+    assert r_vln_solo.accompaniment_instrument == "none"
+
+    r_vocal = infer_track_roles_from_title("Abhishek Raghuram | Raga Shanmukhapriya | Carnatic Vocal")
+    assert r_vocal.lead_instrument == "vocal"
+    assert r_vocal.accompaniment_instrument == "violin"
+    assert r_vocal.inferred_from == "default"
+

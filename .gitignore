@@ -13,6 +13,7 @@ __pycache__/
 models/
 data/annotations.jsonl
 data/voice_overrides.jsonl
+data/instrument_overrides.jsonl
 *.wav
 *.flac
 *.mp3

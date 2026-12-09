@@ -40,6 +40,7 @@ from app.annotations import (
     load_latest_annotations,
     summarize_annotations,
 )
+from app.instrument_overrides import save_instrument_override
 from app.voice_overrides import (
     append_voice_override,
     clear_voice_overrides,
@@ -114,6 +115,11 @@ class VoiceOverrideRequest(BaseModel):
     t_end: float = Field(..., description="Override end time in seconds")
     target_voice: str = Field(..., description="Target voice ('vocal' or 'violin')")
     auto_reattribute: bool = Field(default=True, description="Whether automatic violin-bleed re-attribution is enabled")
+
+
+class InstrumentOverrideRequest(BaseModel):
+    lead_instrument: str = Field(..., description="Lead instrument slug (vocal, veena, flute, violin, ...)")
+    accompaniment_instrument: str = Field(..., description="Accompaniment instrument slug (violin or none)")
 
 
 class AnnotationCreateRequest(BaseModel):
@@ -235,6 +241,7 @@ def create_api_router(
     model_dir: Path,
     annotations_path: Path | None = None,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
 ) -> APIRouter:
     """Create the FastAPI router bound to ``cache_dir``, ``model_dir``, and JSONL stores."""
     router = APIRouter(prefix="/api", tags=["swarascope"])
@@ -249,6 +256,11 @@ def create_api_router(
         voice_overrides_path.resolve()
         if voice_overrides_path is not None
         else (Path(__file__).resolve().parents[1] / "data" / "voice_overrides.jsonl")
+    )
+    resolved_instrument_overrides = (
+        instrument_overrides_path.resolve()
+        if instrument_overrides_path is not None
+        else (Path(__file__).resolve().parents[1] / "data" / "instrument_overrides.jsonl")
     )
 
     # Enforce strictly single-concurrency local GPU / CPU execution so peak VRAM stays < 5.5 GiB
@@ -265,7 +277,10 @@ def create_api_router(
 
     @router.get("/clips")
     async def get_clips() -> dict[str, Any]:
-        clips = list_cached_clips(resolved_cache)
+        clips = list_cached_clips(
+            resolved_cache,
+            instrument_overrides_path=resolved_instrument_overrides,
+        )
         return {"clips": clips, "count": len(clips)}
 
     @router.post("/clips/refresh_titles")
@@ -276,8 +291,29 @@ def create_api_router(
             force=force,
         )
         updated = sum(1 for r in results if r.get("updated"))
-        clips = list_cached_clips(resolved_cache)
+        clips = list_cached_clips(
+            resolved_cache,
+            instrument_overrides_path=resolved_instrument_overrides,
+        )
         return {"updated": updated, "results": results, "clips": clips, "count": len(clips)}
+
+    @router.post("/clips/{clip_id}/instruments")
+    async def post_clip_instruments(clip_id: str, body: InstrumentOverrideRequest) -> dict[str, Any]:
+        _validate_clip_id(clip_id, resolved_cache)
+        try:
+            roles = save_instrument_override(
+                resolved_instrument_overrides,
+                clip_id=clip_id,
+                lead_instrument=body.lead_instrument,
+                accompaniment_instrument=body.accompaniment_instrument,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        invalidate_clip_caches(resolved_cache, clip_id)
+        return {
+            "clip_id": clip_id,
+            "track_roles": roles.to_dict(),
+        }
 
     @router.get("/clips/{clip_id}/analysis")
     async def get_clip_analysis(
@@ -297,6 +333,7 @@ def create_api_router(
                 max_points=max_points,
                 auto_reattribute=auto_reattribute,
                 voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to load clip analysis: {exc}") from exc
@@ -319,6 +356,7 @@ def create_api_router(
                 tonic_hz=tonic_hz,
                 auto_reattribute=auto_reattribute,
                 voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -339,6 +377,7 @@ def create_api_router(
                 tonic_hz=tonic_hz,
                 auto_reattribute=auto_reattribute,
                 voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to compute interplay: {exc}") from exc
@@ -363,6 +402,7 @@ def create_api_router(
             clip_id,
             auto_reattribute=body.auto_reattribute,
             voice_overrides_path=resolved_voice_overrides,
+            instrument_overrides_path=resolved_instrument_overrides,
             need_kinematics=False,
         )
         n_frames = clip["n_frames"]
@@ -389,6 +429,7 @@ def create_api_router(
             clip_id,
             auto_reattribute=auto_reattribute,
             voice_overrides_path=resolved_voice_overrides,
+            instrument_overrides_path=resolved_instrument_overrides,
             need_kinematics=False,
         )
         n_frames = clip["n_frames"]
@@ -453,6 +494,7 @@ def create_api_router(
                 raga=body.raga,
                 auto_reattribute=body.auto_reattribute,
                 voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -474,6 +516,7 @@ def create_api_router(
                 tonic_hz=body.tonic_hz,
                 auto_reattribute=body.auto_reattribute,
                 voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -496,6 +539,7 @@ def create_api_router(
                 tonic_hz=body.tonic_hz,
                 auto_reattribute=body.auto_reattribute,
                 voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -518,6 +562,7 @@ def create_api_router(
                 raga=body.raga,
                 auto_reattribute=body.auto_reattribute,
                 voice_overrides_path=resolved_voice_overrides,
+                instrument_overrides_path=resolved_instrument_overrides,
             )
             record = append_annotation(
                 resolved_annotations,

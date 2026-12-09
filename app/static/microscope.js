@@ -423,6 +423,13 @@ class SwaraScopeWorkbench {
     this.detectedTonicHz = 138.77;
     this.effectiveTonicHz = 138.77;
     this.activeRaga = "shanmukhapriya";
+    this.trackRoles = {
+      lead_instrument: "vocal",
+      accompaniment_instrument: "violin",
+      lead_label: "Vocal",
+      accompaniment_label: "Violin",
+      inferred_from: "default",
+    };
     this.ragaCatalog = null;
     this.ragaIndex = new Map(); // slug -> raga object
     this._ragaPickerOpen = false;
@@ -503,7 +510,10 @@ class SwaraScopeWorkbench {
       statusOverlay: document.getElementById("statusOverlay"),
       vocalCovLabel: document.getElementById("vocalCovLabel"),
       violinCovLabel: document.getElementById("violinCovLabel"),
+      leadInstrumentSelect: document.getElementById("leadInstrumentSelect"),
+      accompInstrumentSelect: document.getElementById("accompInstrumentSelect"),
       autoReattributeBtn: document.getElementById("autoReattributeBtn"),
+      autoReattributeLabel: document.getElementById("autoReattributeLabel"),
       bleedFixCountBadge: document.getElementById("bleedFixCountBadge"),
       flipVoiceBtn: document.getElementById("flipVoiceBtn"),
       resetFlipsBtn: document.getElementById("resetFlipsBtn"),
@@ -821,6 +831,13 @@ class SwaraScopeWorkbench {
     }
     if (this.el.resetFlipsBtn) {
       this.el.resetFlipsBtn.addEventListener("click", () => this.resetManualVoiceFlips());
+    }
+    const onInstrumentChange = () => this.updateClipInstruments();
+    if (this.el.leadInstrumentSelect) {
+      this.el.leadInstrumentSelect.addEventListener("change", onInstrumentChange);
+    }
+    if (this.el.accompInstrumentSelect) {
+      this.el.accompInstrumentSelect.addEventListener("change", onInstrumentChange);
     }
     if (this.el.motifOctInvBtn) {
       this.el.motifOctInvBtn.addEventListener("click", () => {
@@ -1581,6 +1598,7 @@ class SwaraScopeWorkbench {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const analysis = await res.json();
       this.analysisData = analysis;
+      this._applyTrackRolesToUi(analysis.track_roles);
       this._syncVoiceAttributionUi(analysis);
 
       this.detectedTonicHz = analysis.tonic.detected_hz;
@@ -1918,8 +1936,10 @@ class SwaraScopeWorkbench {
     const aLocal = m.violin.kampita_excursion_cents ?? m.violin.peak_to_peak_cents;
     this.el.mVocalP2P.textContent = fmtNum(vLocal, 1, "¢");
     this.el.mViolinP2P.textContent = fmtNum(aLocal, 1, "¢");
+    const leadLbl = this._voiceDisplayLabel("vocal");
+    const accLbl = this._voiceDisplayLabel("violin");
     this.el.mExcursionSub.textContent =
-      `Half-swing: Vocal ±${fmtNum(m.vocal.excursion_amplitude_cents, 1, "¢")} · Violin ±${fmtNum(m.violin.excursion_amplitude_cents, 1, "¢")}`;
+      `Half-swing: ${leadLbl} ±${fmtNum(m.vocal.excursion_amplitude_cents, 1, "¢")} · ${accLbl} ±${fmtNum(m.violin.excursion_amplitude_cents, 1, "¢")}`;
 
     const fmtAnchor = (v) => {
       if (v.anchor_cents === null || v.anchor_cents === undefined) return "Unvoiced in window";
@@ -1935,7 +1955,7 @@ class SwaraScopeWorkbench {
       this.el.mShadowLag.textContent = `${sign}${sh.lag_ms.toFixed(0)} ms`;
       this.el.mShadowOctave.textContent = `${sh.octave_shift_cents >= 0 ? "+" : ""}${sh.octave_shift_cents}¢ oct`;
       this.el.mShadowSub.textContent =
-        `Violin ${sh.lag_ms >= 0 ? "trails" : "leads"} Vocal · DTW dist ${fmtNum(sh.dtw_distance_cents, 1, "¢")} (${sh.aligned_frames} frames)`;
+        `${accLbl} ${sh.lag_ms >= 0 ? "trails" : "leads"} ${leadLbl} · DTW dist ${fmtNum(sh.dtw_distance_cents, 1, "¢")} (${sh.aligned_frames} frames)`;
     } else {
       this.el.mShadowLag.textContent = "N/A";
       this.el.mShadowOctave.textContent = "--";
@@ -1995,7 +2015,7 @@ class SwaraScopeWorkbench {
       this.el.ragaIntelRagaBadge.textContent = profile.raga || "chromatic";
     }
     if (this.el.ragaIntelMeta) {
-      const voiceLbl = profile.voice === "violin" ? "Violin" : "Vocal";
+      const voiceLbl = this._voiceDisplayLabel(profile.voice);
       const pct = profile.n_frames > 0 ? ((100 * profile.n_voiced) / profile.n_frames).toFixed(0) : "0";
       this.el.ragaIntelMeta.textContent =
         `${voiceLbl} · ${profile.n_voiced}/${profile.n_frames} voiced frames (${pct}%) · hop ${Number(profile.hop_ms || 10).toFixed(1)} ms`;
@@ -2339,8 +2359,8 @@ class SwaraScopeWorkbench {
     if (this.el.ipRoleShares) {
       const shares = s.role_shares_pct || {};
       const shortName = {
-        vocal_solo: "VocSolo",
-        violin_solo: "VlnSolo",
+        vocal_solo: `${this._voiceDisplayLabel("vocal")} Solo`,
+        violin_solo: `${this._voiceDisplayLabel("violin")} Solo`,
         unison: "Unison",
         shadowing: "Shadow",
         independent_or_drone: "Drone/Ind",
@@ -2456,23 +2476,95 @@ class SwaraScopeWorkbench {
     return null;
   }
 
+  _voiceDisplayLabel(voiceSlot) {
+    const roles = this.trackRoles || {};
+    if (voiceSlot === "violin") return roles.accompaniment_label || "Violin";
+    return roles.lead_label || "Vocal";
+  }
+
+  _applyTrackRolesToUi(trackRoles) {
+    const roles = trackRoles || {
+      lead_instrument: "vocal",
+      accompaniment_instrument: "violin",
+      lead_label: "Vocal",
+      accompaniment_label: "Violin",
+      inferred_from: "default",
+    };
+    this.trackRoles = roles;
+    const leadLbl = roles.lead_label || "Vocal";
+    const accLbl = roles.accompaniment_label || "Violin";
+
+    if (this.el.leadInstrumentSelect) {
+      this.el.leadInstrumentSelect.value = roles.lead_instrument || "vocal";
+    }
+    if (this.el.accompInstrumentSelect) {
+      this.el.accompInstrumentSelect.value = roles.accompaniment_instrument || "violin";
+    }
+
+    document.querySelectorAll("[data-role-label]").forEach((node) => {
+      const role = node.getAttribute("data-role-label");
+      const prefix = node.getAttribute("data-role-prefix") || "";
+      const suffix = node.getAttribute("data-role-suffix") || "";
+      const base = role === "accomp" ? accLbl : leadLbl;
+      node.textContent = `${prefix}${base}${suffix}`;
+    });
+
+    if (this.el.flipVoiceBtn) {
+      this.el.flipVoiceBtn.textContent = `Flip ${leadLbl} ↔ ${accLbl}`;
+      this.el.flipVoiceBtn.title = `Flip ${leadLbl} ↔ ${accLbl} attribution for the active selection`;
+    }
+    if (this.el.autoReattributeLabel) {
+      this.el.autoReattributeLabel.textContent =
+        roles.lead_instrument === "vocal" && roles.accompaniment_instrument === "violin"
+          ? "Auto-Fix Violin Bleed"
+          : `Auto-Route ${leadLbl}/${accLbl}`;
+    }
+    if (this.swaraView && typeof this.swaraView.setTrackLabels === "function") {
+      this.swaraView.setTrackLabels(leadLbl, accLbl);
+    }
+  }
+
+  async updateClipInstruments() {
+    if (!this.activeClipId || !this.el.leadInstrumentSelect || !this.el.accompInstrumentSelect) return;
+    const lead_instrument = this.el.leadInstrumentSelect.value;
+    const accompaniment_instrument = this.el.accompInstrumentSelect.value;
+    try {
+      const res = await fetch(`/api/clips/${encodeURIComponent(this.activeClipId)}/instruments`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_instrument, accompaniment_instrument }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      this._applyTrackRolesToUi(data.track_roles);
+      await this.loadClip(this.activeClipId, this.effectiveTonicHz, true, this.activeRaga);
+    } catch (err) {
+      this._flashAnnotationFeedback(`Instrument update error: ${err.message || err}`, true);
+    }
+  }
+
   _syncVoiceAttributionUi(analysis) {
     const va = (analysis && analysis.voice_attribution) || null;
     const overrides = (analysis && analysis.voice_overrides) || [];
+    const leadLbl = this._voiceDisplayLabel("vocal");
+    const accLbl = this._voiceDisplayLabel("violin");
 
     if (this.el.autoReattributeBtn) {
       this.el.autoReattributeBtn.classList.toggle("active", this.autoReattribute);
       this.el.autoReattributeBtn.setAttribute("aria-pressed", String(this.autoReattribute));
       if (!this.autoReattribute) {
-        this.el.autoReattributeBtn.title = "Auto-Fix Violin Bleed: off (showing raw separator stems)";
+        this.el.autoReattributeBtn.title = "Auto-Route: off (showing raw separator stems)";
       } else if (va && va.applied && va.phrases_reattributed > 0) {
         const n = va.phrases_reattributed;
         this.el.autoReattributeBtn.title =
-          `Auto-Fix Violin Bleed: ${n} phrase${n === 1 ? "" : "s"} re-attributed ` +
-          `(Vocal ${va.vocal_voiced_pct_before}% → ${va.vocal_voiced_pct_after}%, ` +
-          `Violin ${va.violin_voiced_pct_before}% → ${va.violin_voiced_pct_after}%)`;
+          `Auto-Route (${va.mode || "auto"}): ${n} phrase${n === 1 ? "" : "s"} re-attributed ` +
+          `(${leadLbl} ${va.vocal_voiced_pct_before}% → ${va.vocal_voiced_pct_after}%, ` +
+          `${accLbl} ${va.violin_voiced_pct_before}% → ${va.violin_voiced_pct_after}%)`;
       } else {
-        this.el.autoReattributeBtn.title = "Auto-Fix Violin Bleed: active (0 phrases re-attributed)";
+        this.el.autoReattributeBtn.title = `Auto-Route (${(va && va.mode) || "auto"}): active (0 phrases re-attributed)`;
       }
     }
 
@@ -2637,7 +2729,7 @@ class SwaraScopeWorkbench {
         const q = data.query;
         const spanTxt = q.pitch_span_cents !== null ? ` · Span ${Math.round(q.pitch_span_cents)}¢` : "";
         this.el.sangatiQueryBadge.textContent =
-          `Query (${q.voice}): ${q.t_start.toFixed(2)}s–${q.t_end.toFixed(2)}s${spanTxt}`;
+          `Query (${this._voiceDisplayLabel(q.voice)}): ${q.t_start.toFixed(2)}s–${q.t_end.toFixed(2)}s${spanTxt}`;
       }
       if (this.el.sangatiStatusText) {
         this.el.sangatiStatusText.textContent =
@@ -2753,10 +2845,11 @@ class SwaraScopeWorkbench {
       const mPath = this._buildContourPath(m.aligned_contour_cents || [], 180, 28, 4, 3, yMin, yMax);
       const mStroke = m.voice === "violin" ? "#2DD4BF" : "#F5B041";
 
+      const badgeLbl = this._voiceDisplayLabel(m.voice).slice(0, 3).toUpperCase();
       row.innerHTML =
         `<span class="sg-rank">#${m.rank}</span>` +
         `<span class="sg-time">${m.t_start.toFixed(2)}s–${m.t_end.toFixed(2)}s</span>` +
-        `<span class="sg-voice ${m.voice}">${m.voice === "violin" ? "VLN" : "VCL"}</span>` +
+        `<span class="sg-voice ${m.voice}">${badgeLbl}</span>` +
         `<div class="sg-stat"><span class="sg-stat-k">DTW MAE</span><span class="sg-stat-v">${m.dtw_mae_cents.toFixed(1)}¢</span></div>` +
         `<div class="sg-stat"><span class="sg-stat-k">Dur Ratio</span><span class="sg-stat-v">${m.duration_ratio.toFixed(2)}×</span></div>` +
         `<div class="sg-stat"><span class="sg-stat-k">Octave</span><span class="sg-stat-v">${octTxt}</span></div>` +

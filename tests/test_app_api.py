@@ -94,6 +94,7 @@ def fixture_cache_and_client(tmp_path_factory: pytest.TempPathFactory) -> tuple[
         model_dir=cache_root / "models",
         annotations_path=cache_root / "annotations.jsonl",
         voice_overrides_path=cache_root / "voice_overrides.jsonl",
+        instrument_overrides_path=cache_root / "instrument_overrides.jsonl",
     )
     client = TestClient(app)
     return cache_root, run_key, client
@@ -106,10 +107,12 @@ def test_root_and_static_assets(fixture_cache_and_client: tuple[Path, str, TestC
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "SwaraScope" in res.text
-    assert "v0.5.3" in res.text
+    assert "v0.5.4" in res.text
     assert "3060" not in res.text
     assert "ragaSearchInput" in res.text
     assert "ragaPickerMenu" in res.text
+    assert "leadInstrumentSelect" in res.text
+    assert "accompInstrumentSelect" in res.text
     assert "autoReattributeBtn" in res.text
     assert "flipVoiceBtn" in res.text
     assert "swaraCanvas" in res.text
@@ -720,6 +723,73 @@ def test_voice_override_and_auto_reattribute_endpoints(
     assert del_data["cleared"] == 1
     assert del_data["overrides"] == []
     assert del_data["vocal_voiced_pct"] == pytest.approx(base_voc_pct, abs=0.05)
+
+
+def test_instruments_override_endpoint_and_dynamic_headroom(
+    fixture_cache_and_client: tuple[Path, str, TestClient],
+) -> None:
+    cache_root, clip_id, client = fixture_cache_and_client
+
+    # Default analysis includes track_roles & dynamic multi-octave headroom bounds
+    base = client.get(f"/api/clips/{clip_id}/analysis").json()
+    assert base["track_roles"]["lead_instrument"] == "vocal"
+    assert base["track_roles"]["accompaniment_instrument"] == "violin"
+    assert base["view_defaults"]["y_min_cents"] <= -250.0
+    assert base["view_defaults"]["y_max_cents"] >= 2650.0
+    assert base["kde"]["grid_cents"][0] == pytest.approx(-1400.0)
+    assert base["kde"]["grid_cents"][-1] == pytest.approx(3800.0)
+
+    # POST valid instrument override -> 200 & persisted
+    res_set = client.post(
+        f"/api/clips/{clip_id}/instruments",
+        json={"lead_instrument": "veena", "accompaniment_instrument": "violin"},
+    )
+    assert res_set.status_code == 200
+    data = res_set.json()
+    json.dumps(data, allow_nan=False)
+    assert data["track_roles"]["lead_instrument"] == "veena"
+    assert data["track_roles"]["lead_label"] == "Veena"
+    assert data["track_roles"]["inferred_from"] == "override"
+    assert (cache_root / "instrument_overrides.jsonl").is_file()
+
+    # Subsequent /analysis and /clips immediately reflect the override
+    after = client.get(f"/api/clips/{clip_id}/analysis").json()
+    assert after["track_roles"]["lead_instrument"] == "veena"
+    assert after["track_roles"]["lead_label"] == "Veena"
+    clips_list = client.get("/api/clips").json()["clips"]
+    assert any(c["clip_id"] == clip_id and c["track_roles"]["lead_instrument"] == "veena" for c in clips_list)
+
+    # Invalid lead or accompaniment -> 400
+    assert (
+        client.post(
+            f"/api/clips/{clip_id}/instruments",
+            json={"lead_instrument": "banjo", "accompaniment_instrument": "violin"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            f"/api/clips/{clip_id}/instruments",
+            json={"lead_instrument": "veena", "accompaniment_instrument": "tabla"},
+        ).status_code
+        == 400
+    )
+
+    # Unknown clip -> 404
+    assert (
+        client.post(
+            "/api/clips/unknown_clip_9999/instruments",
+            json={"lead_instrument": "veena", "accompaniment_instrument": "violin"},
+        ).status_code
+        == 404
+    )
+
+    # Restore default vocal/violin on the shared fixture clip
+    restore = client.post(
+        f"/api/clips/{clip_id}/instruments",
+        json={"lead_instrument": "vocal", "accompaniment_instrument": "violin"},
+    )
+    assert restore.status_code == 200
 
 
 def test_ragas_catalog_endpoint_and_nalinakanthi_profile(

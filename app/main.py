@@ -26,6 +26,7 @@ def create_app(
     model_dir: str | Path | None = None,
     annotations_path: str | Path | None = None,
     voice_overrides_path: str | Path | None = None,
+    instrument_overrides_path: str | Path | None = None,
 ) -> FastAPI:
     """Create and configure the SwaraScope FastAPI workbench application."""
     resolved_cache = Path(cache_dir) if cache_dir is not None else (REPO_ROOT / ".cache")
@@ -40,6 +41,11 @@ def create_app(
         if voice_overrides_path is not None
         else (REPO_ROOT / "data" / "voice_overrides.jsonl")
     )
+    resolved_instrument_overrides = (
+        Path(instrument_overrides_path)
+        if instrument_overrides_path is not None
+        else (REPO_ROOT / "data" / "instrument_overrides.jsonl")
+    )
 
     application = FastAPI(
         title=f"{__brand__} Interactive Visual Workbench",
@@ -53,6 +59,7 @@ def create_app(
             resolved_models,
             resolved_annotations,
             resolved_voice_overrides,
+            resolved_instrument_overrides,
         )
     )
 

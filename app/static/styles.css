@@ -559,6 +559,12 @@ body {
   text-align: center;
 }
 
+.inst-select {
+  padding: 3px 6px;
+  font-size: 11px;
+  min-width: 78px;
+}
+
 .toggle-btn {
   background: var(--bg-input);
   color: var(--text-secondary);

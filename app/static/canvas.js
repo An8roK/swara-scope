@@ -85,10 +85,10 @@ const MAX_RIBBON_GAP_S = 0.022;
 function formatOctaveSwara(baseLabel, octaveIdx) {
   const head = baseLabel[0];
   const rest = baseLabel.slice(1);
-  if (octaveIdx >= 2) return `${TARA_LETTER_MAP[head] || head}̇${rest}`;
-  if (octaveIdx === 1) return `${TARA_LETTER_MAP[head] || `${head}̇`}${rest}`;
-  if (octaveIdx === -1) return `${MANDRA_LETTER_MAP[head] || `${head}̣`}${rest}`;
-  if (octaveIdx <= -2) return `-${baseLabel}`;
+  if (octaveIdx >= 2) return `${head}\u0308${rest}`;
+  if (octaveIdx === 1) return `${TARA_LETTER_MAP[head] || `${head}\u0307`}${rest}`;
+  if (octaveIdx === -1) return `${MANDRA_LETTER_MAP[head] || `${head}\u0323`}${rest}`;
+  if (octaveIdx <= -2) return `${head}\u0324${rest}`;
   return baseLabel;
 }
 
@@ -179,6 +179,8 @@ class SwaraCanvasView {
     // Visual options
     this.railMode = "12tet"; // "12tet" | "22shruti"
     this.ragaKey = "shanmukhapriya";
+    this.leadLabel = "Vocal";
+    this.accompLabel = "Violin";
     this.showVocal = true;
     this.showViolin = true;
     this.ribbonMode = "voice"; // "voice" | "velocity" | "gamaka"
@@ -226,16 +228,78 @@ class SwaraCanvasView {
     this.render();
   }
 
+  _computeDynamicYBounds(analysisData) {
+    if (!analysisData) return { yMin: -250, yMax: 2650 };
+    const collectClean = (track) => {
+      if (!track || !Array.isArray(track.cents) || !Array.isArray(track.voiced)) return [];
+      const vals = [];
+      for (let i = 0; i < track.cents.length; i++) {
+        const c = track.cents[i];
+        if (track.voiced[i] && c !== null && c !== undefined && Number.isFinite(c)) {
+          vals.push(c);
+        }
+      }
+      if (vals.length < 5) return vals;
+      // Ignore isolated 1-2 frame octave spikes > 600c away from both immediate neighbors
+      const filtered = [];
+      for (let i = 0; i < vals.length; i++) {
+        if (
+          i > 0 &&
+          i < vals.length - 1 &&
+          Math.abs(vals[i] - vals[i - 1]) > 600 &&
+          Math.abs(vals[i] - vals[i + 1]) > 600
+        ) {
+          continue;
+        }
+        filtered.push(vals[i]);
+      }
+      return filtered.length >= 3 ? filtered : vals;
+    };
+
+    const combined = [...collectClean(analysisData.vocal), ...collectClean(analysisData.violin)];
+    if (combined.length < 5) {
+      const vd = analysisData.view_defaults || {};
+      return {
+        yMin: Number.isFinite(vd.y_min_cents) ? vd.y_min_cents : -250,
+        yMax: Number.isFinite(vd.y_max_cents) ? vd.y_max_cents : 2650,
+      };
+    }
+    combined.sort((a, b) => a - b);
+    const pct = (q) => {
+      const pos = Math.max(0, Math.min(combined.length - 1, q * (combined.length - 1)));
+      const lo = Math.floor(pos);
+      const hi = Math.ceil(pos);
+      return combined[lo] * (1 - (pos - lo)) + combined[hi] * (pos - lo);
+    };
+    const dataMin = pct(0.005);
+    const dataMax = pct(0.995);
+    const yMin = Math.max(-1400, Math.min(-250, Math.floor((dataMin - 200) / 100) * 100));
+    const yMax = Math.min(3800, Math.max(2650, Math.ceil((dataMax + 250) / 100) * 100));
+    return { yMin, yMax };
+  }
+
+  setTrackLabels(leadLabel, accompLabel) {
+    this.leadLabel = leadLabel || "Vocal";
+    this.accompLabel = accompLabel || "Violin";
+  }
+
   setData(analysisData, preserveViewport = false) {
     this.data = analysisData;
     this.duration = analysisData ? analysisData.duration_s : 0;
-    if (analysisData && !preserveViewport) {
-      this.tMin = 0;
-      this.tMax = Math.max(1, this.duration);
-      this.defaultYMin = analysisData.view_defaults.y_min_cents;
-      this.defaultYMax = analysisData.view_defaults.y_max_cents;
-      this.yMin = this.defaultYMin;
-      this.yMax = this.defaultYMax;
+    if (analysisData && analysisData.track_roles) {
+      this.leadLabel = analysisData.track_roles.lead_label || "Vocal";
+      this.accompLabel = analysisData.track_roles.accompaniment_label || "Violin";
+    }
+    if (analysisData) {
+      const dyn = this._computeDynamicYBounds(analysisData);
+      this.defaultYMin = dyn.yMin;
+      this.defaultYMax = dyn.yMax;
+      if (!preserveViewport) {
+        this.tMin = 0;
+        this.tMax = Math.max(1, this.duration);
+        this.yMin = this.defaultYMin;
+        this.yMax = this.defaultYMax;
+      }
     }
     if (this.onViewportChange) this.onViewportChange();
     this.render();
@@ -355,9 +419,12 @@ class SwaraCanvasView {
 
   _drawOctaveBands(ctx, left, width, showRegisterTags = true) {
     const bands = [
+      { lo: -2400, hi: -1200, fill: "rgba(15, 23, 42, 0.56)", tag: "ANU-MANDRA" },
       { lo: -1200, hi: 0, fill: "rgba(15, 23, 42, 0.44)", tag: "MANDRA" },
       { lo: 0, hi: 1200, fill: "rgba(13, 17, 25, 0.0)", tag: "MADHYA" },
       { lo: 1200, hi: 2400, fill: "rgba(30, 41, 59, 0.24)", tag: "TARA" },
+      { lo: 2400, hi: 3600, fill: "rgba(45, 55, 78, 0.30)", tag: "ATI-TARA" },
+      { lo: 3600, hi: 4800, fill: "rgba(30, 41, 59, 0.18)", tag: "ATI-TARA+" },
     ];
     const plotTop = this.padTop;
     const plotBottom = this.padTop + this.plotHeight();
@@ -838,7 +905,7 @@ class SwaraCanvasView {
         this.tMax = Math.min(this.duration, nextTMin + spanT);
 
         const spanY = this._dragOrigYMax - this._dragOrigYMin;
-        let nextYMin = Math.max(-600, Math.min(2400 - spanY, this._dragOrigYMin + dc));
+        let nextYMin = Math.max(-1400, Math.min(3800 - spanY, this._dragOrigYMin + dc));
         this.yMin = nextYMin;
         this.yMax = nextYMin + spanY;
         if (this.onViewportChange) this.onViewportChange();
@@ -893,17 +960,17 @@ class SwaraCanvasView {
         if (e.shiftKey) {
           // Vertical cent zoom centered around cursor
           const centerC = this.yToCents(y);
-          const span = Math.max(300, Math.min(3000, (this.yMax - this.yMin) * zoomFactor));
+          const span = Math.max(300, Math.min(5200, (this.yMax - this.yMin) * zoomFactor));
           const frac = (centerC - this.yMin) / Math.max(1e-6, this.yMax - this.yMin);
           let nextMin = centerC - frac * span;
           let nextMax = nextMin + span;
-          if (nextMin < -600) {
-            nextMin = -600;
+          if (nextMin < -1400) {
+            nextMin = -1400;
             nextMax = nextMin + span;
           }
-          if (nextMax > 2400) {
-            nextMax = 2400;
-            nextMin = Math.max(-600, nextMax - span);
+          if (nextMax > 3800) {
+            nextMax = 3800;
+            nextMin = Math.max(-1400, nextMax - span);
           }
           this.yMin = nextMin;
           this.yMax = nextMax;
@@ -989,8 +1056,8 @@ class SwaraCanvasView {
 
     this.hoverHud.innerHTML =
       `<div><span style="color:#94A3B8">t=</span>${t.toFixed(2)}s · ${centsToSwaraLabel(cCursor)}</div>` +
-      `<div style="color:#F5B041">Vocal:  ${vc !== null ? `${vc.toFixed(1)}¢ (${centsToSwaraLabel(vc)})${vOrn}` : "unvoiced"}</div>` +
-      `<div style="color:#38BDF8">Violin: ${ac !== null ? `${ac.toFixed(1)}¢ (${centsToSwaraLabel(ac)})${aOrn}` : "unvoiced"}</div>`;
+      `<div style="color:#F5B041">${this.leadLabel}: ${vc !== null ? `${vc.toFixed(1)}¢ (${centsToSwaraLabel(vc)})${vOrn}` : "unvoiced"}</div>` +
+      `<div style="color:#38BDF8">${this.accompLabel}: ${ac !== null ? `${ac.toFixed(1)}¢ (${centsToSwaraLabel(ac)})${aOrn}` : "unvoiced"}</div>`;
 
     this.hoverHud.classList.remove("hidden");
     const hudW = this.hoverHud.offsetWidth || 250;
@@ -1731,6 +1798,9 @@ class InterplayRibbonView {
       }
 
       const meta = INTERPLAY_ROLE_META[win.role] || INTERPLAY_ROLE_META.independent_or_drone;
+      let roleLabel = meta.label;
+      if (win.role === "vocal_solo") roleLabel = `${this.swaraView.leadLabel || "Vocal"} Solo`;
+      else if (win.role === "violin_solo") roleLabel = `${this.swaraView.accompLabel || "Violin"} Solo`;
       const lagTxt = win.lag_ms !== null && win.lag_ms !== undefined
         ? `${win.lag_ms >= 0 ? "+" : ""}${win.lag_ms.toFixed(0)} ms`
         : "—";
@@ -1745,7 +1815,7 @@ class InterplayRibbonView {
         : "—";
 
       this.hoverHud.innerHTML =
-        `<div><span style="color:${meta.color};font-weight:700">${meta.label}</span> <span style="color:#94A3B8">t=${t.toFixed(2)}s</span></div>` +
+        `<div><span style="color:${meta.color};font-weight:700">${roleLabel}</span> <span style="color:#94A3B8">t=${t.toFixed(2)}s</span></div>` +
         `<div>Lag: <strong>${lagTxt}</strong> · r: <strong>${corrTxt}</strong> · Oct: <strong>${octTxt}</strong> · MAE: <strong>${maeTxt}</strong></div>`;
 
       this.hoverHud.classList.remove("hidden");

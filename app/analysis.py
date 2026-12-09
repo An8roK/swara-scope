@@ -18,6 +18,7 @@ import pandas as pd
 import soundfile as sf
 from scipy.ndimage import gaussian_filter1d
 
+from app.instrument_overrides import load_instrument_override
 from app.voice_overrides import load_voice_overrides
 from app.youtube_meta import (
     extract_youtube_video_id,
@@ -44,7 +45,11 @@ from core.motif_search import search_motifs
 from core.pitch import hz_to_note_and_kattai
 from core.practice_eval import evaluate_practice_attempt
 from core.raga_analytics import compute_raga_profile
-from core.voice_attribution import reattribute_violin_bleed
+from core.voice_attribution import (
+    TrackRoles,
+    infer_track_roles_from_title,
+    route_clip_instruments,
+)
 
 PRACTICE_STEM_ORDER: tuple[str, ...] = ("mix", "vocal", "violin", "drone")
 
@@ -53,8 +58,8 @@ _KNOWN_YOUTUBE_TITLES: dict[str, str] = {
     "-MJ06Vu688k": "Abhishek Raghuram — Raga Shanmukhapriya",
 }
 
-KDE_MIN_CENTS = -600.0
-KDE_MAX_CENTS = 2400.0
+KDE_MIN_CENTS = -1400.0
+KDE_MAX_CENTS = 3800.0
 KDE_STEP_CENTS = 5.0
 KDE_GRID_CENTS = np.arange(KDE_MIN_CENTS, KDE_MAX_CENTS + 1e-6, KDE_STEP_CENTS, dtype=np.float64)
 
@@ -121,7 +126,62 @@ def _build_clip_title(meta: dict[str, Any], clip_id: str) -> tuple[str, str]:
     return base_title, slice_label
 
 
-def list_cached_clips(cache_dir: Path) -> list[dict[str, Any]]:
+def resolve_clip_track_roles(
+    meta: dict[str, Any],
+    clip_id: str,
+    instrument_overrides_path: Path | None = None,
+) -> TrackRoles:
+    """Resolve effective Lead / Accompaniment instrument roles from manual override or clip title."""
+    override = load_instrument_override(instrument_overrides_path, clip_id)
+    if override is not None:
+        return override
+    title, _ = _build_clip_title(meta, clip_id)
+    return infer_track_roles_from_title(title)
+
+
+def compute_dynamic_y_bounds(
+    vocal_cents: np.ndarray,
+    vocal_voiced: np.ndarray,
+    violin_cents: np.ndarray,
+    violin_voiced: np.ndarray,
+) -> tuple[float, float]:
+    """Compute robust multi-octave vertical bounds with generous headroom (ignoring 1-2 frame spikes)."""
+    cleaned_parts: list[np.ndarray] = []
+    for arr, voiced in ((vocal_cents, vocal_voiced), (violin_cents, violin_voiced)):
+        valid_mask = voiced & np.isfinite(arr)
+        idxs = np.flatnonzero(valid_mask)
+        if idxs.size == 0:
+            continue
+        vals = arr[idxs]
+        if vals.size >= 5:
+            # Drop isolated 1-2 frame octave glitches (> 600c away from both immediate neighbors)
+            keep = np.ones(vals.size, dtype=bool)
+            for i in range(1, vals.size - 1):
+                if abs(vals[i] - vals[i - 1]) > 600.0 and abs(vals[i] - vals[i + 1]) > 600.0:
+                    keep[i] = False
+            filtered = vals[keep]
+            cleaned_parts.append(filtered if filtered.size >= 3 else vals)
+        else:
+            cleaned_parts.append(vals)
+
+    if not cleaned_parts:
+        return -250.0, 2650.0
+    all_valid = np.concatenate(cleaned_parts)
+    if all_valid.size < 5:
+        return -250.0, 2650.0
+
+    data_min = float(np.percentile(all_valid, 0.5))
+    data_max = float(np.percentile(all_valid, 99.5))
+    y_lo = max(-1400.0, min(-250.0, math.floor((data_min - 200.0) / 100.0) * 100.0))
+    y_hi = min(3800.0, max(2650.0, math.ceil((data_max + 250.0) / 100.0) * 100.0))
+    return float(y_lo), float(y_hi)
+
+
+def list_cached_clips(
+    cache_dir: Path,
+    *,
+    instrument_overrides_path: Path | None = None,
+) -> list[dict[str, Any]]:
     """Scan ``cache_dir`` for completed SwaraScope runs and return sorted summaries."""
     if not cache_dir.is_dir():
         return []
@@ -142,6 +202,7 @@ def list_cached_clips(cache_dir: Path) -> list[dict[str, Any]]:
 
         clip_id = run_dir.name
         title, slice_label = _build_clip_title(meta, clip_id)
+        roles = resolve_clip_track_roles(meta, clip_id, instrument_overrides_path)
         source = meta.get("source") or {}
         tonic = meta.get("tonic") or {}
         coverage = meta.get("pitch_coverage") or {}
@@ -154,6 +215,7 @@ def list_cached_clips(cache_dir: Path) -> list[dict[str, Any]]:
                 "title": title,
                 "slice_label": slice_label,
                 "display_label": f"[{slice_label}] {truncate_dropdown_title(title, 62)}",
+                "track_roles": roles.to_dict(),
                 "video_id": source.get("video_id") or _extract_youtube_id(source.get("url")),
                 "channel": source.get("channel"),
                 "url": source.get("url"),
@@ -513,10 +575,10 @@ def find_default_phrase_window(
     return round(start_s, 2), round(end_s, 2)
 
 
-# In-memory memoization of phrase-level violin-bleed re-attribution keyed by
-# (cache_dir, clip_id, parquet_mtime_ns); tonic-invariant since STFT features depend on audio + pitch.
-_VOICE_ATTRIBUTION_CACHE: dict[tuple[str, str, int], tuple[np.ndarray, np.ndarray, dict[str, Any]]] = {}
-_VOICE_ATTRIBUTION_CACHE_MAX = 32
+# In-memory memoization of phrase-level instrument routing keyed by
+# (cache_dir, clip_id, parquet_mtime_ns, lead_instrument, accompaniment_instrument).
+_VOICE_ATTRIBUTION_CACHE: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, dict[str, Any]]] = {}
+_VOICE_ATTRIBUTION_CACHE_MAX = 48
 
 # In-memory memoization of clip-level gamaka segmentation keyed by
 # (cache_dir, clip_id, parquet_mtime_ns, rounded_tonic_hz, raga_key, auto_reattribute, overrides_sig).
@@ -570,10 +632,16 @@ def _compute_overrides_signature(overrides: list[dict[str, Any]]) -> tuple[tuple
     )
 
 
-def _empty_reattribution_report(vocal_voiced: np.ndarray, violin_voiced: np.ndarray) -> dict[str, Any]:
+def _empty_reattribution_report(
+    vocal_voiced: np.ndarray,
+    violin_voiced: np.ndarray,
+    *,
+    mode: str = "vocal_violin_bleed",
+) -> dict[str, Any]:
     voc_pct = round(100.0 * float(np.mean(vocal_voiced)), 2) if vocal_voiced.size else 0.0
     vln_pct = round(100.0 * float(np.mean(violin_voiced)), 2) if violin_voiced.size else 0.0
     return {
+        "mode": mode,
         "applied": False,
         "phrases_evaluated": 0,
         "phrases_reattributed": 0,
@@ -586,6 +654,9 @@ def _empty_reattribution_report(vocal_voiced: np.ndarray, violin_voiced: np.ndar
         "delta_rolloff85_hz": None,
         "delta_centroid_hz": None,
         "delta_violin_harm_db": None,
+        "delta_decay_slope_db_per_s": None,
+        "delta_crest_db": None,
+        "delta_upper_harm_db": None,
         "anchor_frames": 0,
         "phrases": [],
     }
@@ -600,29 +671,40 @@ def _get_cached_voice_attribution(
     violin_cents_base: np.ndarray,
     hop_ms: float,
     base_tonic_hz: float,
+    track_roles: TrackRoles,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    cache_key = (str(cache_dir.resolve()), clip_id, int(mtime_ns))
+    cache_key = (
+        str(cache_dir.resolve()),
+        clip_id,
+        int(mtime_ns),
+        track_roles.lead_instrument,
+        track_roles.accompaniment_instrument,
+    )
     cached = _VOICE_ATTRIBUTION_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     voc_path = resolve_stem_file(cache_dir, clip_id, "vocal")
+    vln_path = resolve_stem_file(cache_dir, clip_id, "violin")
     voc_audio, voc_sr = _read_mono_audio(voc_path)
-    if voc_audio is None or voc_sr is None:
+    vln_audio, vln_sr = _read_mono_audio(vln_path)
+    eff_sr = voc_sr or vln_sr
+    if voc_sr is not None and vln_sr is not None and voc_sr != vln_sr:
+        vln_audio = None
+
+    if eff_sr is None and track_roles.accompaniment_instrument != "none":
         report = _empty_reattribution_report(np.isfinite(vocal_cents_base), np.isfinite(violin_cents_base))
         res_tuple = (vocal_cents_base.copy(), violin_cents_base.copy(), report)
     else:
-        vln_path = resolve_stem_file(cache_dir, clip_id, "violin")
-        vln_audio, vln_sr = _read_mono_audio(vln_path)
-        if vln_sr != voc_sr:
-            vln_audio = None
-        att = reattribute_violin_bleed(
+        att = route_clip_instruments(
             vocal_cents_base,
             violin_cents_base,
             voc_audio,
             vln_audio,
-            voc_sr,
+            int(eff_sr or 44100),
             base_tonic_hz,
+            lead_instrument=track_roles.lead_instrument,
+            accompaniment_instrument=track_roles.accompaniment_instrument,
             hop_ms=hop_ms,
         )
         res_tuple = (att.vocal_cents, att.violin_cents, att.report.to_dict())
@@ -640,14 +722,16 @@ def load_attributed_clip_contours(
     tonic_hz: float | None = None,
     auto_reattribute: bool = True,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
     need_kinematics: bool = False,
 ) -> dict[str, Any]:
-    """Load clip pitch contours with non-destructive auto violin-bleed re-attribution and manual flips."""
+    """Load clip pitch contours with non-destructive instrument routing and manual flips."""
     run_dir = cache_dir / clip_id
     meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
     parquet_path = run_dir / "pitch_curves.parquet"
     mtime_ns = parquet_path.stat().st_mtime_ns if parquet_path.is_file() else 0
     df = pd.read_parquet(parquet_path, engine="pyarrow")
+    track_roles = resolve_clip_track_roles(meta, clip_id, instrument_overrides_path)
 
     base_tonic_hz = float((meta.get("tonic") or {}).get("tonic_hz") or 138.59)
     times = df["time_s"].to_numpy(dtype=np.float64)
@@ -677,6 +761,7 @@ def load_attributed_clip_contours(
             violin_cents_base=base_vln,
             hop_ms=hop_ms,
             base_tonic_hz=base_tonic_hz,
+            track_roles=track_roles,
         )
         work_voc = att_voc.copy()
         work_vln = att_vln.copy()
@@ -771,6 +856,8 @@ def load_attributed_clip_contours(
         "vocal_vel": vocal_vel,
         "violin_vel": violin_vel,
         "auto_reattribute": bool(auto_reattribute),
+        "track_roles": track_roles.to_dict(),
+        "roles_sig": (track_roles.lead_instrument, track_roles.accompaniment_instrument),
         "voice_attribution": report,
         "voice_overrides": overrides,
         "overrides_sig": _compute_overrides_signature(overrides),
@@ -809,6 +896,7 @@ def get_cached_clip_segmentation(
     raga_key: str = "chromatic",
     auto_reattribute: bool = True,
     overrides_sig: tuple[Any, ...] = (),
+    roles_sig: tuple[str, str] = ("vocal", "violin"),
 ) -> tuple[GamakaSegmentationResult, GamakaSegmentationResult]:
     """Compute or retrieve cached Vocal + Violin two-tier raga-aware gamaka segmentation."""
     parquet_path = cache_dir / clip_id / "pitch_curves.parquet"
@@ -822,6 +910,7 @@ def get_cached_clip_segmentation(
         norm_raga,
         bool(auto_reattribute),
         overrides_sig,
+        roles_sig,
     )
 
     cached = _SEGMENTATION_CACHE.get(cache_key)
@@ -865,6 +954,7 @@ def compute_span_features_for_clip(
     raga: str | None = None,
     auto_reattribute: bool = True,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
 ) -> tuple[dict[str, float], float, str]:
     """Extract standardized 25-feature tabular vector for an annotated span on a cached clip."""
     clip = load_attributed_clip_contours(
@@ -873,6 +963,7 @@ def compute_span_features_for_clip(
         tonic_hz=tonic_hz,
         auto_reattribute=auto_reattribute,
         voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
         need_kinematics=True,
     )
     eff_raga = resolve_clip_raga(clip["meta"], clip_id, raga)
@@ -909,6 +1000,7 @@ def compute_raga_profile_payload(
     tonic_hz: float | None = None,
     auto_reattribute: bool = True,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute or retrieve a cached raga grammar & microtonal profile for a clip voice."""
     voice_norm = voice.strip().lower()
@@ -935,6 +1027,8 @@ def compute_raga_profile_payload(
         else []
     )
     overrides_sig = _compute_overrides_signature(overrides)
+    roles = resolve_clip_track_roles(meta, clip_id, instrument_overrides_path)
+    roles_sig = (roles.lead_instrument, roles.accompaniment_instrument)
 
     cache_key = (
         str(cache_dir.resolve()),
@@ -945,6 +1039,7 @@ def compute_raga_profile_payload(
         voice_norm,
         bool(auto_reattribute),
         overrides_sig,
+        roles_sig,
     )
     cached = _RAGA_PROFILE_CACHE.get(cache_key)
     if cached is not None:
@@ -956,6 +1051,7 @@ def compute_raga_profile_payload(
         tonic_hz=eff_tonic_hz,
         auto_reattribute=auto_reattribute,
         voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
         need_kinematics=False,
     )
     masked_cents = clip[f"{voice_norm}_cents"]
@@ -987,6 +1083,7 @@ def compute_interplay_payload(
     tonic_hz: float | None = None,
     auto_reattribute: bool = True,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute or retrieve cached dual-voice interplay & shadowing analytics for a clip."""
     run_dir = cache_dir / clip_id
@@ -1002,6 +1099,8 @@ def compute_interplay_payload(
         else []
     )
     overrides_sig = _compute_overrides_signature(overrides)
+    roles = resolve_clip_track_roles(meta, clip_id, instrument_overrides_path)
+    roles_sig = (roles.lead_instrument, roles.accompaniment_instrument)
 
     cache_key = (
         str(cache_dir.resolve()),
@@ -1010,6 +1109,7 @@ def compute_interplay_payload(
         round(eff_tonic_hz, 4),
         bool(auto_reattribute),
         overrides_sig,
+        roles_sig,
     )
     cached = _INTERPLAY_CACHE.get(cache_key)
     if cached is not None:
@@ -1021,6 +1121,7 @@ def compute_interplay_payload(
         tonic_hz=eff_tonic_hz,
         auto_reattribute=auto_reattribute,
         voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
         need_kinematics=False,
     )
     result = compute_interplay(clip["vocal_cents"], clip["violin_cents"], hop_ms=clip["hop_ms"])
@@ -1050,6 +1151,7 @@ def compute_motif_search_payload(
     tonic_hz: float | None = None,
     auto_reattribute: bool = True,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run Subsequence DTW motif search across cached vocal/violin contours."""
     valid_voices = {"vocal", "violin"}
@@ -1082,6 +1184,7 @@ def compute_motif_search_payload(
         tonic_hz=tonic_hz,
         auto_reattribute=auto_reattribute,
         voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
         need_kinematics=False,
     )
     eff_tonic_hz = clip["eff_tonic_hz"]
@@ -1121,6 +1224,7 @@ def compute_practice_eval_payload(
     tonic_hz: float | None = None,
     auto_reattribute: bool = True,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate a live practice pitch attempt against a cached clip reference phrase."""
     v_key = voice.strip().lower()
@@ -1139,6 +1243,7 @@ def compute_practice_eval_payload(
         tonic_hz=tonic_hz,
         auto_reattribute=auto_reattribute,
         voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
         need_kinematics=False,
     )
     ref_hop_ms = clip["hop_ms"]
@@ -1182,6 +1287,7 @@ def build_clip_analysis_payload(
     max_points: int | None = None,
     auto_reattribute: bool = True,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build full clip analysis payload for the Swara-Canvas & Intonation Fingerprint."""
     clip = load_attributed_clip_contours(
@@ -1190,6 +1296,7 @@ def build_clip_analysis_payload(
         tonic_hz=tonic_hz,
         auto_reattribute=auto_reattribute,
         voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
         need_kinematics=True,
     )
     meta = clip["meta"]
@@ -1232,6 +1339,7 @@ def build_clip_analysis_payload(
         raga_key=eff_raga,
         auto_reattribute=auto_reattribute,
         overrides_sig=clip["overrides_sig"],
+        roles_sig=clip["roles_sig"],
     )
     merged_events = sorted(
         [ev.to_dict() for ev in vocal_seg.events] + [ev.to_dict() for ev in violin_seg.events],
@@ -1243,15 +1351,8 @@ def build_clip_analysis_payload(
     violin_kde = compute_kde_curve(violin_cents, violin_voiced)
     folded_kde = compute_folded_kde_payload(vocal_cents, vocal_voiced, violin_cents, violin_voiced)
 
-    # Suggested default Y-axis framing
-    all_valid = np.concatenate([vocal_cents[vocal_voiced], violin_cents[violin_voiced]])
-    if all_valid.size >= 10:
-        y_lo = max(KDE_MIN_CENTS, math.floor((float(np.percentile(all_valid, 2.0)) - 140.0) / 100.0) * 100.0)
-        y_hi = min(KDE_MAX_CENTS, math.ceil((float(np.percentile(all_valid, 98.0)) + 140.0) / 100.0) * 100.0)
-        y_lo = min(y_lo, -150.0)
-        y_hi = max(y_hi, 1350.0)
-    else:
-        y_lo, y_hi = -200.0, 1500.0
+    # Dynamic multi-octave Y-axis framing with headroom above ati-tara & below mandra
+    y_lo, y_hi = compute_dynamic_y_bounds(vocal_cents, vocal_voiced, violin_cents, violin_voiced)
 
     default_start_s, default_end_s = find_default_phrase_window(df, window_s=5.0)
 
@@ -1269,6 +1370,7 @@ def build_clip_analysis_payload(
         "title": title,
         "slice_label": slice_label,
         "raga": eff_raga,
+        "track_roles": clip["track_roles"],
         "duration_s": float((meta.get("source") or {}).get("duration_s") or (times[-1] if n_frames else 0.0)),
         "dt_s": round(dt_s * stride, 5),
         "frames": int(times[sl].shape[0]),
@@ -1395,6 +1497,7 @@ def compute_phrase_metrics_payload(
     raga: str | None = None,
     auto_reattribute: bool = True,
     voice_overrides_path: Path | None = None,
+    instrument_overrides_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compute exact Gamaka Microscope & Shadowing diagnostics on ``[start_s, end_s]``."""
     if end_s <= start_s:
@@ -1406,6 +1509,7 @@ def compute_phrase_metrics_payload(
         tonic_hz=tonic_hz,
         auto_reattribute=auto_reattribute,
         voice_overrides_path=voice_overrides_path,
+        instrument_overrides_path=instrument_overrides_path,
         need_kinematics=True,
     )
     meta = clip["meta"]
@@ -1444,6 +1548,7 @@ def compute_phrase_metrics_payload(
         raga_key=eff_raga,
         auto_reattribute=auto_reattribute,
         overrides_sig=clip["overrides_sig"],
+        roles_sig=clip["roles_sig"],
     )
 
     phrase_gamaka_summary = {

@@ -21,7 +21,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">SwaraScope</span>
-          <span class="brand-badge">v0.5.3</span>
+          <span class="brand-badge">v0.5.4</span>
         </div>
       </div>
 
@@ -87,15 +87,34 @@
         </select>
       </div>
 
+      <div class="control-group instrument-roles-group" title="Lead and Accompaniment instrument roles (drives Veena/Flute/Vocal routing)">
+        <label class="field-label" for="leadInstrumentSelect">Lead</label>
+        <select id="leadInstrumentSelect" class="studio-select inst-select" aria-label="Lead instrument">
+          <option value="vocal" selected>Vocal</option>
+          <option value="veena">Veena</option>
+          <option value="flute">Flute</option>
+          <option value="violin">Violin</option>
+          <option value="nadaswaram">Nadaswaram</option>
+          <option value="chitravina">Chitravina</option>
+          <option value="mandolin">Mandolin</option>
+          <option value="other">Other</option>
+        </select>
+        <label class="field-label" for="accompInstrumentSelect">Accomp</label>
+        <select id="accompInstrumentSelect" class="studio-select inst-select" aria-label="Accompaniment instrument">
+          <option value="violin" selected>Violin</option>
+          <option value="none">None (Solo)</option>
+        </select>
+      </div>
+
       <div class="control-group">
         <button id="toggleVocalBtn" class="voice-pill vocal active" type="button">
-          <span class="dot"></span>Vocal <span id="vocalCovLabel" class="cov-val">--%</span>
+          <span class="dot"></span><span data-role-label="lead">Vocal</span> <span id="vocalCovLabel" class="cov-val">--%</span>
         </button>
         <button id="toggleViolinBtn" class="voice-pill violin active" type="button">
-          <span class="dot"></span>Violin <span id="violinCovLabel" class="cov-val">--%</span>
+          <span class="dot"></span><span data-role-label="accomp">Violin</span> <span id="violinCovLabel" class="cov-val">--%</span>
         </button>
-        <button id="autoReattributeBtn" class="bleed-fix-pill active" type="button" aria-pressed="true" title="Auto-Fix Violin Bleed: active">
-          <span>Auto-Fix Violin Bleed</span>
+        <button id="autoReattributeBtn" class="bleed-fix-pill active" type="button" aria-pressed="true" title="Auto-Route Instruments: active">
+          <span id="autoReattributeLabel">Auto-Fix Violin Bleed</span>
           <span id="bleedFixCountBadge" class="bleed-count hidden">0</span>
         </button>
       </div>
@@ -129,7 +148,7 @@
 
       <div class="control-group right-aligned">
         <div class="motif-toolbar" aria-label="Selection and motif finder controls">
-          <button id="flipVoiceBtn" class="voice-flip-btn" type="button" disabled title="Flip Vocal ↔ Violin attribution for the active selection">
+          <button id="flipVoiceBtn" class="voice-flip-btn" type="button" disabled title="Flip Lead ↔ Accompaniment attribution for the active selection">
             Flip Vocal ↔ Violin
           </button>
           <button id="resetFlipsBtn" class="voice-flip-reset-btn hidden" type="button" title="Reset manual voice flips for this clip">
@@ -140,8 +159,8 @@
           </button>
           <select id="motifTargetSelect" class="studio-select motif-target-select" aria-label="Motif search target voices" title="Target voices for motif search">
             <option value="both" selected>Target: Both</option>
-            <option value="vocal">Target: Vocal</option>
-            <option value="violin">Target: Violin</option>
+            <option value="vocal" data-role-label="lead" data-role-prefix="Target: ">Target: Vocal</option>
+            <option value="violin" data-role-label="accomp" data-role-prefix="Target: ">Target: Violin</option>
           </select>
           <button id="motifOctInvBtn" class="mini-toggle-btn active" type="button" aria-pressed="true" title="Octave-invariant motif matching (-1, 0, +1 oct)">Oct-Inv</button>
           <button id="sangatiDrawerToggleBtn" class="sangati-drawer-btn" type="button" aria-expanded="false" aria-controls="sangatiStackDrawer" title="Toggle Sangati Stack drawer">
@@ -201,8 +220,8 @@
         </div>
         <div class="interplay-summary-row">
           <div class="interplay-legend" aria-label="Interplay role legend">
-            <span class="ip-leg-item"><i class="ip-dot" style="background:#F5B041"></i>Voc Solo</span>
-            <span class="ip-leg-item"><i class="ip-dot" style="background:#38BDF8"></i>Vln Solo</span>
+            <span class="ip-leg-item"><i class="ip-dot" style="background:#F5B041"></i><span data-role-label="lead" data-role-suffix=" Solo">Vocal Solo</span></span>
+            <span class="ip-leg-item"><i class="ip-dot" style="background:#38BDF8"></i><span data-role-label="accomp" data-role-suffix=" Solo">Violin Solo</span></span>
             <span class="ip-leg-item"><i class="ip-dot" style="background:#34D399"></i>Unison</span>
             <span class="ip-leg-item"><i class="ip-dot" style="background:#A78BFA"></i>Shadowing</span>
             <span class="ip-leg-item"><i class="ip-dot" style="background:#475569"></i>Drone/Ind</span>
@@ -268,8 +287,8 @@
         <span class="field-label">Mix</span>
         <div class="segmented" role="group" aria-label="Stem mix presets">
           <button class="seg-btn mix-btn active" type="button" data-mix="mix">Mix</button>
-          <button class="seg-btn mix-btn" type="button" data-mix="vocal">Vocal</button>
-          <button class="seg-btn mix-btn" type="button" data-mix="violin">Violin</button>
+          <button class="seg-btn mix-btn" type="button" data-mix="vocal" data-role-label="lead">Vocal</button>
+          <button class="seg-btn mix-btn" type="button" data-mix="violin" data-role-label="accomp">Violin</button>
           <button class="seg-btn mix-btn" type="button" data-mix="duet">Duet</button>
         </div>
       </div>
@@ -288,8 +307,8 @@
             <button id="clearGhostBtn" class="ghost-clear-btn hidden" type="button" title="Clear pinned Phase Portrait ghost">Clear Ghost</button>
             <div class="mini-segmented" role="group" aria-label="Phase portrait voice filter">
               <button class="mini-seg-btn active" type="button" data-phase-voice="both">Both</button>
-              <button class="mini-seg-btn" type="button" data-phase-voice="vocal">Vocal</button>
-              <button class="mini-seg-btn" type="button" data-phase-voice="violin">Violin</button>
+              <button class="mini-seg-btn" type="button" data-phase-voice="vocal" data-role-label="lead">Vocal</button>
+              <button class="mini-seg-btn" type="button" data-phase-voice="violin" data-role-label="accomp">Violin</button>
             </div>
             <div class="mini-segmented" role="group" aria-label="Phase portrait octave mode">
               <button class="mini-seg-btn active" type="button" data-phase-register="abs">Abs</button>
@@ -316,11 +335,11 @@
             <div class="metric-label">Kampita Rate</div>
             <div class="metric-pair">
               <div class="metric-voice vocal">
-                <span class="mv-tag">Vocal</span>
+                <span class="mv-tag" data-role-label="lead">Vocal</span>
                 <span id="mVocalRate" class="mv-val">-- Hz</span>
               </div>
               <div class="metric-voice violin">
-                <span class="mv-tag">Violin</span>
+                <span class="mv-tag" data-role-label="accomp">Violin</span>
                 <span id="mViolinRate" class="mv-val">-- Hz</span>
               </div>
             </div>
@@ -332,11 +351,11 @@
             <div class="metric-label">Local Kampita</div>
             <div class="metric-pair">
               <div class="metric-voice vocal">
-                <span class="mv-tag">Vocal</span>
+                <span class="mv-tag" data-role-label="lead">Vocal</span>
                 <span id="mVocalP2P" class="mv-val">-- ¢</span>
               </div>
               <div class="metric-voice violin">
-                <span class="mv-tag">Violin</span>
+                <span class="mv-tag" data-role-label="accomp">Violin</span>
                 <span id="mViolinP2P" class="mv-val">-- ¢</span>
               </div>
             </div>
@@ -348,11 +367,11 @@
             <div class="metric-label">Anchor · Span</div>
             <div class="metric-stack">
               <div class="anchor-row vocal">
-                <span class="mv-tag">Vocal</span>
+                <span class="mv-tag" data-role-label="lead">Vocal</span>
                 <span id="mVocalAnchor" class="mono-val">--</span>
               </div>
               <div class="anchor-row violin">
-                <span class="mv-tag">Violin</span>
+                <span class="mv-tag" data-role-label="accomp">Violin</span>
                 <span id="mViolinAnchor" class="mono-val">--</span>
               </div>
             </div>
@@ -399,8 +418,8 @@
             <div class="anno-left">
               <span class="tray-label">Label</span>
               <select id="annoVoiceSelect" class="anno-select anno-voice-select" aria-label="Annotation voice">
-                <option value="vocal">Vocal</option>
-                <option value="violin">Violin</option>
+                <option value="vocal" data-role-label="lead">Vocal</option>
+                <option value="violin" data-role-label="accomp">Violin</option>
               </select>
               <button id="annoConfirmBtn" class="anno-btn confirm" type="button" title="Confirm heuristic label">✓ Confirm</button>
               <select id="annoRelabelSelect" class="anno-select anno-relabel-select" aria-label="Relabel ornament">
@@ -457,8 +476,8 @@
           <span class="panel-title">Raga Intelligence</span>
           <span id="ragaIntelRagaBadge" class="raga-intel-badge">Shanmukhapriya</span>
           <div class="mini-segmented raga-voice-pill" role="group" aria-label="Raga Intelligence voice">
-            <button class="mini-seg-btn active" type="button" data-raga-voice="vocal">Vocal</button>
-            <button class="mini-seg-btn" type="button" data-raga-voice="violin">Violin</button>
+            <button class="mini-seg-btn active" type="button" data-raga-voice="vocal" data-role-label="lead">Vocal</button>
+            <button class="mini-seg-btn" type="button" data-raga-voice="violin" data-role-label="accomp">Violin</button>
           </div>
           <span id="ragaIntelMeta" class="panel-subtitle">--</span>
         </div>
@@ -583,17 +602,17 @@
               <span class="mx-pct" data-stem-pct="mix">100%</span>
             </div>
             <div class="mixer-row" data-stem="vocal">
-              <span class="mx-name vocal">Vocal</span>
-              <button class="mx-btn solo-btn" type="button" data-stem-solo="vocal" title="Solo Vocal">S</button>
-              <button class="mx-btn mute-btn" type="button" data-stem-mute="vocal" title="Mute Vocal">M</button>
-              <input id="volVocal" class="mx-slider vocal" type="range" min="0" max="1" step="0.01" value="0" data-stem-vol="vocal" aria-label="Vocal volume" />
+              <span class="mx-name vocal" data-role-label="lead">Vocal</span>
+              <button class="mx-btn solo-btn" type="button" data-stem-solo="vocal" title="Solo Lead">S</button>
+              <button class="mx-btn mute-btn" type="button" data-stem-mute="vocal" title="Mute Lead">M</button>
+              <input id="volVocal" class="mx-slider vocal" type="range" min="0" max="1" step="0.01" value="0" data-stem-vol="vocal" aria-label="Lead volume" />
               <span class="mx-pct" data-stem-pct="vocal">0%</span>
             </div>
             <div class="mixer-row" data-stem="violin">
-              <span class="mx-name violin">Violin</span>
-              <button class="mx-btn solo-btn" type="button" data-stem-solo="violin" title="Solo Violin">S</button>
-              <button class="mx-btn mute-btn" type="button" data-stem-mute="violin" title="Mute Violin">M</button>
-              <input id="volViolin" class="mx-slider violin" type="range" min="0" max="1" step="0.01" value="0" data-stem-vol="violin" aria-label="Violin volume" />
+              <span class="mx-name violin" data-role-label="accomp">Violin</span>
+              <button class="mx-btn solo-btn" type="button" data-stem-solo="violin" title="Solo Accompaniment">S</button>
+              <button class="mx-btn mute-btn" type="button" data-stem-mute="violin" title="Mute Accompaniment">M</button>
+              <input id="volViolin" class="mx-slider violin" type="range" min="0" max="1" step="0.01" value="0" data-stem-vol="violin" aria-label="Accompaniment volume" />
               <span class="mx-pct" data-stem-pct="violin">0%</span>
             </div>
             <div class="mixer-row" data-stem="drone">
@@ -640,8 +659,8 @@
           <div class="mic-config-row">
             <label class="field-label" for="practiceRefVoiceSelect">Ref Stem</label>
             <select id="practiceRefVoiceSelect" class="studio-select shruti-select" aria-label="Reference voice to score against">
-              <option value="vocal" selected>Master Vocal</option>
-              <option value="violin">Master Violin</option>
+              <option value="vocal" selected data-role-label="lead" data-role-prefix="Master ">Master Vocal</option>
+              <option value="violin" data-role-label="accomp" data-role-prefix="Master ">Master Violin</option>
             </select>
           </div>
           <div class="mic-actions-row">
